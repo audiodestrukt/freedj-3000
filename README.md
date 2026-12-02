@@ -757,7 +757,7 @@ contributor on each change.
 
 ## License
 
-GPL-2.0-or-later. If you build a product with this, the product must be open source. That is intentional.
+GPL-2.0-or-later: the full text is in [COPYING](COPYING). If you build a product with this, the product must be open source. That is intentional.
 
 The macOS app has [libusb](https://libusb.info) 1.0.27 built in (LGPL-2.1-or-later; its source is in the [`libusb1-sys`](https://crates.io/crates/libusb1-sys/0.7.0) crate).
 
