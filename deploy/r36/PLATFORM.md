@@ -26,7 +26,7 @@ so nobody has to do it again.
 
 `r36sh.py` waits (15 s) for the handheld to dial in, runs the command,
 prints the output. The handheld dials `10.55.0.1:4444` every 2 s, plus any
-address in `ports/opendeck/dial-hosts.txt` (one a line: this computer's LAN
+address in `/storage/opendeck-remote/dial-hosts.txt` (one a line: this computer's LAN
 address, for when the handheld is on the network instead of the cable; then
 `R36SH_HOST=<that address> deploy/r36/r36sh.py …`).
 
@@ -40,9 +40,13 @@ USB Ethernet / a Wi-Fi dongle, audio, MIDI): a hub can't do both. For a
 shell over the network, a boot service is installed on the handheld:
 
 - `/storage/.config/system.d/opendeck-remote.service` (enabled; EmuELEC
-  starts units there at boot) runs `ports/opendeck/remote.sh`: the port as a
-  host unless USB Link is up, and a root shell that dials each address in
-  `ports/opendeck/dial-hosts.txt` on port 4444, every 3 s.
+  starts units there at boot) runs `/storage/opendeck-remote/remote.sh`: the
+  port as a host unless USB Link is up, and a root shell that dials each
+  address in `dial-hosts.txt` beside it on port 4444, every 3 s. It is all on
+  internal storage, not the ROMs card, so the shell still comes up with the
+  card read-only, broken or out (EmuELEC remounts a FAT card with errors
+  read-only). An older install ran it from `ports/opendeck/`; running
+  `--install-remote` again moves it.
 - On the computer: `R36SH_HOST=<its LAN address> deploy/r36/r36sh.py 'cmd'`.
   Give the computer a fixed address (a DHCP reservation): the handheld dials
   that number.

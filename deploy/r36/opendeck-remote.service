@@ -1,9 +1,9 @@
 [Unit]
-Description=OpenDeck remote shell and USB host mode (deploy/r36/remote.sh)
+Description=OpenDeck remote shell and USB host mode (deploy/r36/remote.sh, on internal storage)
 After=network.target
 
 [Service]
-ExecStart=/bin/sh /storage/roms/ports/opendeck/remote.sh
+ExecStart=/bin/sh /storage/opendeck-remote/remote.sh
 Restart=always
 RestartSec=5
 

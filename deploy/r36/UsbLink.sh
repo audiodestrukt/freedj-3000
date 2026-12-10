@@ -99,10 +99,11 @@ log="${OD:-/tmp}/usblink.txt"
   # commands: this EmuELEC's bash crashes (SIGSEGV) reading commands from
   # anything but a -c string.
   S=$(command -v sh)
-  # Over the cable (10.55.0.1), then any computer named in opendeck/dial-hosts.txt
+  # Over the cable (10.55.0.1), then any computer named in dial-hosts.txt
+  # (the network shell's, /storage/opendeck-remote; an older install's, in ports/opendeck)
   # (one address a line: a LAN address, for when the port is a host and the
   # handheld is on the network through a USB Ethernet adapter or dongle).
-  hosts="10.55.0.1 $(grep -v '^#' "${OD:-/tmp}/dial-hosts.txt" 2>/dev/null | tr '\n' ' ')"
+  hosts="10.55.0.1 $(cat /storage/opendeck-remote/dial-hosts.txt "${OD:-/tmp}/dial-hosts.txt" 2>/dev/null | grep -v '^#' | sort -u | tr '\n' ' ')"
   dial="while true; do for h in $hosts; do $B --norc --noprofile -c \"exec 3<>/dev/tcp/\$h/4444 && exec $S <&3 >&3 2>&3\" 2>>'$dlog'; done; sleep 2; done"
   systemctl stop opendeck-dial 2>/dev/null; systemctl reset-failed opendeck-dial 2>/dev/null
   if systemd-run --unit=opendeck-dial --setenv=HOME=/storage --setenv=TERM=dumb $B -c "$dial"; then

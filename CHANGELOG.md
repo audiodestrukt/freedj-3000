@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **R36: the network shell no longer needs the ROMs card.** It ran from `ports/opendeck/` on the card, so a card gone read-only, broken or swapped took the shell with it, just when you need it to look. It now lives on internal storage (`/storage/opendeck-remote`); `r36sh.py --install-remote` again moves an older install.
+
 ## [0.3.44] — 2026-12-09
 
 ### Fixed

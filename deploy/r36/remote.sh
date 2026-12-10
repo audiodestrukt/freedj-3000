@@ -4,15 +4,17 @@
 #
 # - The OTG port as a host (a powered hub: USB Ethernet or a Wi-Fi dongle,
 #   audio interfaces, MIDI), unless USB Link has made it a device.
-# - A root shell that dials each computer in opendeck/dial-hosts.txt, again
-#   every 3 s: `R36SH_HOST=<that computer> deploy/r36/r36sh.py`.  The port is
-#   4444, or the number in opendeck/dial-port: a second handheld on the same
+# - A root shell that dials each computer in dial-hosts.txt (next to this
+#   script), again every 3 s: `R36SH_HOST=<that computer> deploy/r36/r36sh.py`.
+#   The port is 4444, or the number in dial-port: a second handheld on the same
 #   network dials its own port (R36SH_PORT), so a command can't land on the
 #   wrong one.
 #   No SSH server on this EmuELEC, and its bash can't read commands from a
 #   socket: bash opens the connection, busybox sh runs the commands.
 
-OD=/storage/roms/ports/opendeck
+# Internal storage (ext4), not the ROMs card: the shell is how a broken,
+# read-only or swapped card gets looked at, so it can't live on the card.
+OD=/storage/opendeck-remote
 B=$(command -v bash)
 S=$(command -v sh)
 P=$(cat "$OD/dial-port" 2>/dev/null); P=${P:-4444}
