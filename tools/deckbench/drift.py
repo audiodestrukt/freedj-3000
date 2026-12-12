@@ -32,6 +32,7 @@ Configurations (each its own OpenDeck run):
   r36-44k      WSOLA at 48 kHz playing a 44.1 kHz file (resampled on load)
   r36-1cpu     r36 squeezed onto one core (taskset), as a busy handheld
   bungee       the Bungee stretcher, 48 kHz
+  skew         desktop, the master's clock 32 ppm off the tempo it sends
 
 Loopback only: never on a network with real decks.  Linux; needs xvfb-run,
 pactl and parec.  Exit status 0 = every configuration passed.
@@ -54,6 +55,10 @@ CONFIGS = {
     "r36-44k":  dict(rate=48000, track_rate=44100, env={"OPENDECK_STRETCH": "wsola", "OPENDECK_SAMPLE_RATE": "48000"}),
     "r36-1cpu": dict(rate=48000, cpus="0", env={"OPENDECK_STRETCH": "wsola", "OPENDECK_SAMPLE_RATE": "48000"}),
     "bungee":   dict(rate=48000, env={"OPENDECK_STRETCH": "bungee", "OPENDECK_SAMPLE_RATE": "48000"}),
+    # A master whose clock is off its stated tempo, as two real devices'
+    # crystals always are: it plays at 126.006 and Link carries 126.01
+    # (two decimals), 32 ppm apart. Only SYNC's phase loop keeps up.
+    "skew":     dict(rate=44100, master=126.006, env={}),
 }
 
 
@@ -151,7 +156,8 @@ class Drift:
         script = f"4:play; 6:sync; {quit_at}:quit"
         series = []                      # (t, link err beats)
         with Bench(numbers=[2, 3], on=True, init={2: "play,master", 3: "play,sync"}, shift=0) as bench:
-            bench.post(f"api/deck/2/tempo/{MASTER_TEMPO:g}")
+            master = cfg.get("master", MASTER_TEMPO)
+            bench.post(f"api/deck/2/tempo/{master}")
             env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
             env.update(XDG_DATA_HOME=str(out / "xdg"), XDG_CONFIG_HOME=str(out / "xdg"), OPENDECK_LINK_IFACE="lo",
                        OPENDECK_STEMS="0", OPENDECK_AUTOPLAY="0", OPENDECK_SCRIPT=script,
@@ -175,6 +181,8 @@ class Drift:
                     s = bench.state()
                     me = self.device(s)
                     mp = (s["decks"]["2"] or {}).get("phase")
+                    if mp:      # the bench rounds its own tempo to 0.01: the true one
+                        mp = [mp[0], mp[1], master]
                     if mp:
                         master_phases.append(mp)
                     if me and (me.get("status") or {}).get("sync") and me.get("phase") and mp:

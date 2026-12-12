@@ -183,7 +183,25 @@ enum PhaseAct {
 struct SyncPhase {
     /// A nudge happened; measure the offset at the next beat after it settles.
     pending: bool,
+    /// The integral term: a standing speed trim (fraction, ±TRIM_MAX) that
+    /// soaks up the difference between the master's clock and ours.  Two
+    /// devices' crystals are always some tens of ppm apart, and Link sends
+    /// tempo to 0.01 BPM, so a deck at exactly the master's stated tempo
+    /// still slides; with a dead band and no integral it slid to the band's
+    /// edge (0.01 beat, 5 ms at 126) and was knocked back, over and over.
+    trim: f64,
 }
+
+/// SYNC's phase loop gains, per master beat: the proportional part of the
+/// error corrected over the next beat, and how much of it goes into the
+/// standing trim.  Kp 0.3 / Ki 0.03: poles at |0.85|, settled in ~20 beats,
+/// and a beat's timing jitter moves the trim by 3 % of itself.
+const SYNC_KP: f64 = 0.3;
+const SYNC_KI: f64 = 0.03;
+/// Larger errors (a fresh SYNC) pull in at the old half-per-beat.
+const SYNC_KP_FAR: f64 = 0.5;
+/// The trim's reach: 0.2 % is 2000 ppm, far beyond any two clocks.
+const TRIM_MAX: f64 = 0.002;
 
 impl SyncPhase {
     /// Every loop pass. Returns true when the held offset must be cleared
@@ -191,6 +209,7 @@ impl SyncPhase {
     fn tick(&mut self, sync: bool, jogging: bool) -> bool {
         if !sync {
             self.pending = false;
+            self.trim = 0.0;
             return true;
         }
         if jogging { self.pending = true; }
@@ -205,11 +224,19 @@ impl SyncPhase {
             return PhaseAct::Hold(phase_err(frac, 0.0));
         }
         let err = phase_err(frac, offset);
-        // Correct half the error per master beat: bounded like a jog nudge,
-        // and halving avoids the overshoot a full correction gives (measured
-        // ±0.02 beat oscillation at gain 1).
-        if err.abs() > 0.01 { PhaseAct::Correct((-(err as f32) * 0.5).clamp(-0.03, 0.03)) } else { PhaseAct::None }
+        // PI: the trim learns the clock difference; the proportional part
+        // corrects over one beat (bounded like a jog nudge).  No dead band:
+        // that is what let the phase ride to ±0.01 beat and snap back.
+        if err.abs() < 0.03 {
+            self.trim = (self.trim - SYNC_KI * err).clamp(-TRIM_MAX, TRIM_MAX);
+        }
+        let kp = if err.abs() > 0.03 { SYNC_KP_FAR } else { SYNC_KP };
+        if err.abs() > 1e-9 { PhaseAct::Correct((-(err * kp) as f32).clamp(-0.03, 0.03)) } else { PhaseAct::None }
     }
+
+    /// The standing speed trim (a fraction of the tempo): play at
+    /// `want × (1 + trim)` between corrections.
+    fn trim(&self) -> f64 { self.trim }
 }
 
 impl LinkState {
@@ -1973,9 +2000,10 @@ impl ProDjSender {
                             // Tempo: set the fader so our effective BPM equals the master's.
                             let want = (master_bpm / grid.bpm as f32).clamp(1.0 - 0.16, 1.0 + 0.16);
                             let have = fader as f32;
+                            let trimmed = want * (1.0 + phase.trim() as f32);
                             if (want - have).abs() > 0.0002 {
                                 st.fader_speed.store(want.to_bits(), Ordering::Relaxed);
-                                if nudge.is_none() { st.speed.store(want.to_bits(), Ordering::Relaxed); }
+                                if nudge.is_none() { st.speed.store(trimmed.to_bits(), Ordering::Relaxed); }
                                 log::debug!("ProDJ sync: tempo → {:+.2}% ({master_bpm:.2} BPM)", (want - 1.0) * 100.0);
                             }
                             // Phase: on each master beat, nudge toward phase 0.
@@ -1996,7 +2024,8 @@ impl ProDjSender {
                                         PhaseAct::Correct(offset) => {
                                             let period_s = 60.0 / master_bpm.max(1.0);
                                             nudge = Some((offset, now + Duration::from_secs_f32(period_s)));
-                                            st.speed.store((want + offset).to_bits(), Ordering::Relaxed);
+                                            let trimmed = want * (1.0 + phase.trim() as f32);
+                                            st.speed.store((trimmed + offset).to_bits(), Ordering::Relaxed);
                                             log::debug!("ProDJ sync: phase {frac:.3} vs held {held:+.3} → nudge {:+.2}%", offset * 100.0);
                                         }
                                     }
@@ -2007,7 +2036,10 @@ impl ProDjSender {
                     if let Some((_, until)) = nudge {
                         if now >= until {
                             nudge = None;
-                            st.speed.store(st.fader_speed.load(Ordering::Relaxed), Ordering::Relaxed);
+                            // Back to the fader, with SYNC's standing trim while synced.
+                            let fader = f32::from_bits(st.fader_speed.load(Ordering::Relaxed));
+                            let trim = if sync { phase.trim() as f32 } else { 0.0 };
+                            st.speed.store((fader * (1.0 + trim)).to_bits(), Ordering::Relaxed);
                         }
                     }
 
@@ -2444,7 +2476,12 @@ mod sync_offset_tests {
             PhaseAct::Correct(o) => assert!(o > 0.0, "behind → speed up, got {o}"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(p.on_master_beat(0.005, 0.0, false), PhaseAct::None, "inside the dead band");
+        // No dead band: a small error gets a small correction (the old 0.01
+        // beat band let the phase ride to 5 ms and snap back).
+        match p.on_master_beat(0.005, 0.0, false) {
+            PhaseAct::Correct(o) => assert!(o < 0.0 && o > -0.003, "a 0.005 beat lead: a small slow-down, got {o}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The CDJ behaviour SHIFT GRID depends on: a nudge while synced is kept.
@@ -2508,10 +2545,45 @@ mod sync_offset_tests {
                     PhaseAct::None => 0.0,
                     PhaseAct::Hold(_) => unreachable!(),
                 };
-                frac += corr + drift;
+                frac += corr + p.trim() + drift;
             }
             let err = phase_err(frac.rem_euclid(1.0), held);
             assert!(err.abs() < 0.02, "start {start} hold {held} drift {drift}: ended {err:+.3} off");
+        }
+    }
+
+    /// Two real clocks: the master runs some ppm off the tempo it sends
+    /// (32 ppm is 126.006 played, 126.01 sent), so a deck at exactly that
+    /// tempo slides.  The trim learns the difference and the phase sits on
+    /// the beat, not riding to the edge of a dead band (±5 ms at 126) and
+    /// snapping back.  With a beat's timing jittered ±1 ms (a busy network)
+    /// it still holds within a few ms and never walks away.
+    #[test]
+    fn a_skewed_master_clock_is_learned_not_chased() {
+        let beat_ms = 60_000.0 / 126.0;
+        for (skew_ppm, jitter_ms) in [(32.0, 0.0), (-50.0, 0.0), (300.0, 0.0), (32.0, 1.0)] {
+            let mut p = SyncPhase::default();
+            let mut frac: f64 = 0.04;
+            let mut seed = 7u32;
+            let mut late = Vec::new();
+            for beat in 0..2000 {
+                p.tick(true, false);
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let jit = ((seed >> 8) as f64 / (1u32 << 24) as f64 - 0.5) * 2.0 * jitter_ms / beat_ms;
+                let corr = match p.on_master_beat((frac + jit).rem_euclid(1.0), 0.0, false) {
+                    PhaseAct::Correct(o) => o as f64,
+                    _ => 0.0,
+                };
+                frac += corr + p.trim() + skew_ppm * 1e-6;
+                if beat >= 1000 { late.push(phase_err(frac.rem_euclid(1.0), 0.0) * beat_ms); }
+            }
+            let worst = late.iter().fold(0f64, |m, e| m.max(e.abs()));
+            let mean = late.iter().sum::<f64>() / late.len() as f64;
+            let limit = if jitter_ms > 0.0 { 1.0 } else { 0.05 };
+            assert!(worst < limit && mean.abs() < limit / 2.0,
+                    "{skew_ppm} ppm, jitter ±{jitter_ms} ms: worst {worst:.3} ms, mean {mean:+.3} ms");
+            // The trim is the clock difference; jitter moves it a few tens of ppm.
+            assert!((p.trim() + skew_ppm * 1e-6).abs() < 1e-6 + jitter_ms * 5e-5, "{skew_ppm} ppm: trim {:.1} ppm", p.trim() * 1e6);
         }
     }
 

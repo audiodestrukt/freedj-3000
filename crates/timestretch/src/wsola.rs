@@ -27,6 +27,11 @@ use opendeck_types::PipelineStage;
 const SEQUENCE_MS: f32 = 40.0;   // chunk length placed per iteration
 const SEEK_MS:     f32 = 15.0;   // search window for the best-matching start
 const OVERLAP_MS:  f32 = 8.0;    // crossfade between consecutive chunks
+/// How much a candidate's match score (normalised correlation, −1..1) is
+/// marked down at the window's edge, against one on the nominal position:
+/// ties and silence land exactly where the deck's accounting says, and a
+/// steady signal cannot creep across the window and wrap.
+const OFF_CENTRE_COST: f32 = 0.15;
 
 pub struct WsolaStage {
     channels:   usize,
@@ -50,6 +55,9 @@ pub struct WsolaStage {
     skip_frac:  f64,
     /// Nothing placed since the last reset: the first chunk is copied straight.
     primed:     bool,
+    /// The cursor has been put half a search window early (after the first
+    /// chunk), so the search is centred on the nominal position.
+    centred:    bool,
 
     /// Stretched output FIFO (interleaved), read by the resampler.
     stretched:  Vec<f32>,
@@ -75,6 +83,7 @@ impl WsolaStage {
             mono_prev: Vec::with_capacity(ovl),
             skip_frac: 0.0,
             primed: false,
+            centred: false,
             stretched: Vec::with_capacity(seq * ch * 4),
             read_pos: 0.0,
             in_frames: 0,
@@ -89,6 +98,19 @@ impl WsolaStage {
     /// Input frames that must be buffered before a chunk can be placed.
     fn need(&self) -> usize { self.seq + self.seek }
 
+    /// The offset (frames into the search window) that puts a chunk where
+    /// the deck's accounting says: the window is centred on the nominal
+    /// position, and a chunk plays at 1× through its whole span, so its
+    /// middle, not its start, is put on the nominal timeline; then a
+    /// click anywhere in it is off by at most half a chunk × (tempo − 1).
+    fn target(&self) -> usize {
+        // A chunk's input runs at 1x from its crossfade in to the end of
+        // the tail crossfaded out of it: its centre is (seq + ovl) / 2 in
+        // (measured: the clicks' mean error at +5 % and -8 % both go to 0).
+        let mid = (self.seq + self.ovl) as f64 / 2.0 * (self.tempo - 1.0);
+        ((self.seek / 2) as f64 + mid).round().clamp(0.0, (self.seek - 1) as f64) as usize
+    }
+
     /// Offset (frames, 0..seek) whose first `ovl` frames best continue `prev`.
     /// Normalised cross-correlation on a mono downmix; coarse step then a
     /// fine pass around the best, as SoundTouch does.
@@ -101,6 +123,9 @@ impl WsolaStage {
         }));
         self.mono_prev.clear();
         self.mono_prev.extend((0..ovl).map(|f| self.prev[f * ch..(f + 1) * ch].iter().sum::<f32>()));
+        let prev_energy: f32 = self.mono_prev.iter().map(|v| v * v).sum();
+        let centre = self.target() as f32;
+        let half = (seek / 2) as f32;
         let score = |off: usize| -> f32 {
             let cand = &self.mono_in[off..off + ovl];
             let (mut corr, mut energy) = (0.0f32, 0.0f32);
@@ -108,10 +133,14 @@ impl WsolaStage {
                 corr += a * b;
                 energy += a * a;
             }
-            corr / (energy.sqrt() + 1e-9)
+            // Fully normalised, so the off-centre cost means the same at
+            // every level; silence scores 0 everywhere and goes to the centre.
+            let n = (energy * prev_energy).sqrt();
+            let s = if n > 1e-9 { corr / n } else { 0.0 };
+            s - OFF_CENTRE_COST * (off as f32 - centre).abs() / half.max(1.0)
         };
         const COARSE: usize = 4;
-        let mut best = (f32::MIN, 0usize);
+        let mut best = (score(centre as usize), centre as usize);
         let mut off = 0;
         while off < seek { let s = score(off); if s > best.0 { best = (s, off); } off += COARSE; }
         let lo = best.1.saturating_sub(COARSE - 1);
@@ -124,7 +153,8 @@ impl WsolaStage {
     /// remember its tail, advance the input cursor by `out_chunk * tempo`.
     fn place_chunk(&mut self) {
         let (ch, seq, ovl) = (self.channels, self.seq, self.ovl);
-        let off = if self.primed && (self.tempo - 1.0).abs() > 1e-6 { self.best_offset() } else { 0 };
+        // At 1x (or Master Tempo off) no search: the nominal position itself.
+        let off = if !self.primed { 0 } else if (self.tempo - 1.0).abs() > 1e-6 { self.best_offset() } else { self.target() };
         let start = off * ch;
         if self.primed {
             // Crossfade prev (fading out) with the chunk's head (fading in).
@@ -149,7 +179,16 @@ impl WsolaStage {
         self.prev.clear();
         self.prev.extend_from_slice(&self.input[body_end..body_end + ovl * ch]);
         // Advance: (seq - ovl) output frames cost (seq - ovl) * tempo input frames.
-        self.skip_frac += (seq - ovl) as f64 * self.tempo;
+        // After the first chunk (placed at offset 0, so a CUE lands on its
+        // transient) the cursor sits half a search window early, so the
+        // window [0, seek) is the nominal position ± seek/2: a chunk is
+        // found on either side of where the deck's accounting (output k =
+        // input k × tempo) puts it, not 0..15 ms after it, which was heard
+        // as a creeping, wrapping timing error.
+        let first = !self.centred;
+        self.centred = true;
+        self.skip_frac += (seq - ovl) as f64 * self.tempo - if first { (self.seek / 2) as f64 } else { 0.0 };
+        if self.skip_frac < 0.0 { self.skip_frac = 0.0; }
         let skip = self.skip_frac.floor() as usize;
         self.skip_frac -= skip as f64;
         let skip = skip.min(self.input.len() / ch);
@@ -237,6 +276,7 @@ impl PipelineStage for WsolaStage {
         self.read_pos = 0.0;
         self.skip_frac = 0.0;
         self.primed = false;
+        self.centred = false;
         self.in_frames = 0;
         self.owed = 0.0;
     }
@@ -262,6 +302,89 @@ mod tests {
         // Output frame k is input frame k (the first chunk starts at frame 0).
         for k in [0usize, 1000, 20_000, 40_000] {
             assert!((out[k * 2] - input[k * 2]).abs() < 1e-6, "frame {k}: {} vs {}", out[k * 2], input[k * 2]);
+        }
+    }
+
+    /// Where each click of `input` (one every `period` frames from 0) comes
+    /// out, against where the deck's accounting puts it (input frame k is
+    /// output frame k / speed): the errors in ms.
+    fn click_errors(speed: f32, input: &[f32], period: usize, sr: u32) -> Vec<f64> {
+        let mut s = WsolaStage::new(sr, 2);
+        s.set_speed(speed);
+        let mut out = Vec::new();
+        for chunk in input.chunks(512 * 2) { s.process(chunk, &mut out); }
+        let mono: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
+        let mut errs = Vec::new();
+        let mut j = 1;
+        loop {
+            let expect = (j * period) as f64 / speed as f64;
+            let (lo, hi) = ((expect - 0.03 * sr as f64) as usize, (expect + 0.03 * sr as f64) as usize);
+            if hi >= mono.len() { break; }
+            if let Some(i) = (lo..hi).find(|&i| mono[i].abs() > 0.3) {
+                errs.push((i as f64 - expect) / sr as f64 * 1000.0);
+            } else {
+                errs.push(f64::NAN);
+            }
+            j += 1;
+        }
+        errs
+    }
+
+    fn click_train(sr: u32, period: usize, secs: usize, noise: f32) -> Vec<f32> {
+        let n = sr as usize * secs;
+        let mut x = vec![0f32; n * 2];
+        let mut seed = 12345u32;
+        for f in 0..n {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            let mut v = r * noise + (f as f32 * 0.031).sin() * noise;
+            let k = f % period;
+            if k < (sr as usize / 250) { v += (k as f32 * 0.26).sin() * (-(k as f32) / (sr as f32 * 0.001)).exp(); }
+            x[2 * f] = v;
+            x[2 * f + 1] = v;
+        }
+        x
+    }
+
+    /// The bug behind a synced R36 drifting by ear: each chunk started
+    /// anywhere in a 15 ms window after where the deck thought it was, and
+    /// on steady material the choice crept across it and wrapped (a ±5 ms
+    /// sawtooth, measured by tools/deckbench/drift.py, invisible on Link).
+    /// Centred on the nominal position, and preferring it, every click of
+    /// a 120 BPM train at +5 % and −8 % lands where the deck says, and the
+    /// error does not grow with time.
+    #[test]
+    fn clicks_land_where_the_deck_says_they_do() {
+        let sr = 48_000;
+        let period = sr as usize / 2;
+        for (speed, noise) in [(1.05f32, 0.0f32), (0.92, 0.0), (1.05, 0.05), (1.16, 0.05)] {
+            let errs = click_errors(speed, &click_train(sr, period, 60, noise), period, sr);
+            assert!(errs.len() > 60, "@{speed}: {} clicks", errs.len());
+            // A splice can skip a sliver of input at a large tempo under a
+            // continuous signal (compressing time throws input away; a 4 ms click
+            // can fall in what is thrown): a few lost there (3 in 100 at +16 %),
+            // none on clean clicks.
+            let lost = errs.iter().filter(|e| !e.is_finite()).count();
+            assert!(lost == 0 || (noise > 0.0 && lost * 20 <= errs.len()), "@{speed}: {lost} clicks lost: {errs:.1?}");
+            let errs: Vec<f64> = errs.into_iter().filter(|e| e.is_finite()).collect();
+            let worst = errs.iter().fold(0f64, |m, e| m.max(e.abs()));
+            let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+            // No drift: the last quarter (a minute on) is held to the same bound.
+            let late = errs[errs.len() * 3 / 4..].iter().fold(0f64, |m, e| m.max(e.abs()));
+            // WSOLA plays each chunk at 1x: a click late in one is off by up
+            // to half a chunk (16 ms) x the tempo change, ±0.8 ms at +5 %.
+            // Under a continuous signal the search moves a splice to keep the
+            // waveform whole, up to half the window (7.5 ms): jitter round
+            // the beat, never away from it.
+            let ramp = 24.0 * (1.0 - 1.0 / speed as f64).abs() + 0.5;
+            let bound = if noise > 0.0 { SEEK_MS as f64 / 2.0 + ramp } else { ramp };
+            // No drift: every quarter of the minute sits on the beat on average,
+            // and they agree with each other to 1 ms.
+            let q = errs.len() / 4;
+            let quarters: Vec<f64> = errs.chunks(q).take(4).map(|c| c.iter().sum::<f64>() / c.len() as f64).collect();
+            assert!(worst < bound && late < bound && quarters.iter().all(|m| m.abs() < 1.5)
+                        && quarters.iter().fold(f64::MIN, |m, v| m.max(*v)) - quarters.iter().fold(f64::MAX, |m, v| m.min(*v)) < 1.0,
+                    "@{speed} noise {noise}: worst {worst:.2} ms (bound {bound:.2}), last quarter {late:.2}, mean {mean:+.2}, quarters {quarters:+.2?}: {errs:.1?}");
         }
     }
 
