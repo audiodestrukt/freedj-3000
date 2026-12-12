@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.45] — 2026-12-11
+
 ### Fixed
 - **A synced deck is heard on the beat, not late by the sound card's buffering** (in part). The heard position (and so SYNC's phase, the beats sent on Link and the playhead) counted only OpenDeck's own buffer, never the device's or the sound server's, so a deck whose beats were exactly on the master's was heard 65–79 ms late here, on every platform, since the start. The output now reports its latency from the device's own timestamps. Through PipeWire's ALSA plugin that reports only part of it (13 of ~84 ms here); `OPENDECK_OUTPUT_LATENCY_MS` adds what a device does not report.
 - **The R36 (and any deck on the WSOLA stretcher) no longer slides off the beat by ear.** Each 40 ms chunk was spliced from anywhere 0–15 ms after where the deck thought it was playing, and on steady material the choice crept across that window and wrapped: a synced R36 sounded up to ±5 ms off, sliding and snapping back, while its Link beats stayed exact. The search is now centred on the nominal position and prefers it; drift measured 0.7 ms/min (was −6.2), wobble ±0.5 ms. At large tempo changes WSOLA can still drop a very short transient (3 clicks in 100 at +16 %), as time-domain stretching does.
