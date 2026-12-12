@@ -59,6 +59,11 @@ CONFIGS = {
     # crystals always are: it plays at 126.006 and Link carries 126.01
     # (two decimals), 32 ppm apart. Only SYNC's phase loop keeps up.
     "skew":     dict(rate=44100, master=126.006, env={}),
+    # No SYNC: the R36 settings at a fixed +5 % (exactly the master's
+    # tempo), so the speed never moves: whatever slides here is the
+    # deck's accounting, not the phase loop.  Judged against its own beats.
+    "r36-fixed": dict(rate=48000, sync=False, env={"OPENDECK_STRETCH": "wsola", "OPENDECK_SAMPLE_RATE": "48000"}),
+    "fixed":    dict(rate=44100, sync=False, env={}),
 }
 
 
@@ -105,6 +110,9 @@ def beat_err(times, phase):
 def fit(t, err_beats, bpm):
     """Mean (beats), worst (beats), slope (ms per minute), spread round the line (ms)."""
     t, e = np.asarray(t), np.asarray(err_beats)
+    # Unwrap across ±0.5 beat (a deck not synced can sit near half a beat off).
+    e = np.unwrap(e * 2 * np.pi) / (2 * np.pi)
+    e = e - np.round(np.median(e))
     ms = e * 60000.0 / bpm
     if len(t) < 4:
         return None
@@ -153,7 +161,8 @@ class Drift:
         out = self.work / name
         out.mkdir(exist_ok=True)
         quit_at = self.a.secs + 20
-        script = f"4:play; 6:sync; {quit_at}:quit"
+        sync = cfg.get("sync", True)
+        script = f"4:play; 6:{'sync' if sync else 'tempo=5'}; {quit_at}:quit"
         series = []                      # (t, link err beats)
         with Bench(numbers=[2, 3], on=True, init={2: "play,master", 3: "play,sync"}, shift=0) as bench:
             master = cfg.get("master", MASTER_TEMPO)
@@ -185,7 +194,8 @@ class Drift:
                         mp = [mp[0], mp[1], master]
                     if mp:
                         master_phases.append(mp)
-                    if me and (me.get("status") or {}).get("sync") and me.get("phase") and mp:
+                    if me and ((me.get("status") or {}).get("sync") or not sync) and me.get("phase") and mp \
+                            and abs(me["phase"][2] - mp[2]) < 0.05:
                         if synced_at is None:
                             synced_at = time.time()
                         t = max(me["phase"][0], mp[0])
@@ -239,7 +249,10 @@ class Drift:
             why.append(f"audio wobbles ±{af['spread_ms']:.1f} ms")
         if abs(af["mean_ms"]) > LIMITS["audio_offset_ms"]:
             why.append(f"audio {af['mean_ms']:+.0f} ms off the master's beat")
-        detail = (f"link {lf['mean_beat']:+.3f} beat (worst {lf['worst_beat']:.3f}), {lf['slope_ms_min']:+.2f} ms/min; "
+        own = af["slope_ms_min"] - lf["slope_ms_min"]
+        if abs(own) > LIMITS["slope_ms_min"]:
+            why.append(f"audio slides {own:+.1f} ms/min off its own Link beats")
+        detail = (f"audio vs own beats {own:+.2f} ms/min; link {lf['mean_beat']:+.3f} beat (worst {lf['worst_beat']:.3f}), {lf['slope_ms_min']:+.2f} ms/min; "
                   f"audio {af['mean_ms']:+.1f} ms ±{af['spread_ms']:.1f}, {af['slope_ms_min']:+.2f} ms/min ({af['n']} clicks)")
         return name, not why, detail + ("" if not why else "  ← " + "; ".join(why)), res
 

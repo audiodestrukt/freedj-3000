@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
             Some(g) => {
                 let per = 60_000.0 / g.bpm;
                 let a = g.anchor_sample as f64 / sr as f64 * 1000.0;
-                println!("{path}: {frames} frames @ {sr} Hz, first sound {:.2} ms, {:.3} BPM, first grid beat {:.2} ms",
+                println!("{path}: {frames} frames @ {sr} Hz, first sound {:.2} ms, {:.6} BPM, first grid beat {:.2} ms",
                          first as f64 / sr as f64 * 1000.0, g.bpm, a % per);
             }
             None => println!("{path}: {frames} frames @ {sr} Hz, no BPM"),

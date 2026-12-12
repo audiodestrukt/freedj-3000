@@ -290,10 +290,66 @@ fn fit_grid(onset: &[f32], bpm0: f32, sr: f32) -> (f64, usize) {
         if sc > best.2 { best = (b, ph, sc); }
         b += 0.001;
     }
+    // Exact: the search moves in 0.001 BPM (8 ppm at 120), from MiniBPM's
+    // estimate, so it never lands on the true tempo, and a grid 10 ppm off
+    // slides the heard beat ~0.6 ms a minute off a synced master.  Instead
+    // find every beat's onset peak to a fraction of a hop and fit a straight
+    // line through them: over two minutes of beats that is a ppm or two.
+    let (mut bpm, mut phase) = (best.0, best.1);
+    for _ in 0..2 {
+        match refine_line(&sm, phase, period0(bpm)) {
+            Some((per, ph)) if (per / period0(bpm) - 1.0).abs() < 5e-4 => { bpm = hop_rate * 60.0 / per; phase = ph; }
+            _ => break,
+        }
+    }
     const REKORDBOX_LEAD_MS: f64 = 6.0;
-    let period = period0(best.0);
-    let phase = (best.1 + REKORDBOX_LEAD_MS / 1000.0 * hop_rate).rem_euclid(period);
-    (best.0, (phase * HOP as f64).round() as usize)
+    let period = period0(bpm);
+    let phase = (phase + REKORDBOX_LEAD_MS / 1000.0 * hop_rate).rem_euclid(period);
+    (bpm, (phase * HOP as f64).round() as usize)
+}
+
+/// The straight line through the beats' onset peaks: each beat's peak in
+/// `sm` near where the grid (`phase` + k × `period`, in hops) puts it, to a
+/// fraction of a hop (a parabola through the peak and its neighbours);
+/// the weak ones (a break, a quiet intro) left out, then any more than a
+/// hop off the first line.  Returns (period, phase) in hops, or None with
+/// too few beats to trust.
+fn refine_line(sm: &[f32], phase: f64, period: f64) -> Option<(f64, f64)> {
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();   // (beat, peak position, weight)
+    let mut k = 0usize;
+    loop {
+        let pred = phase + k as f64 * period;
+        if pred + 3.0 >= sm.len() as f64 { break; }
+        if pred >= 3.0 {
+            let lo = (pred - 2.0).round() as usize;
+            let hi = (pred + 2.0).round() as usize;
+            let (mut bi, mut bv) = (lo, f32::MIN);
+            for i in lo..=hi { if sm[i] > bv { bv = sm[i]; bi = i; } }
+            if bi > lo && bi < hi {
+                let (y0, y1, y2) = (sm[bi - 1], sm[bi], sm[bi + 1]);
+                let den = y0 - 2.0 * y1 + y2;
+                let off = if den < 0.0 { (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                pts.push((k as f64, bi as f64 + off as f64, bv as f64));
+            }
+        }
+        k += 1;
+    }
+    if pts.len() < 16 { return None; }
+    let mut w: Vec<f64> = pts.iter().map(|p| p.2).collect();
+    w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let floor = 0.5 * w[w.len() / 2];
+    pts.retain(|p| p.2 >= floor);
+    let fit = |pts: &[(f64, f64, f64)]| -> Option<(f64, f64)> {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(x, y, wt) in pts { sw += wt; sx += wt * x; sy += wt * y; sxx += wt * x * x; sxy += wt * x * y; }
+        let d = sw * sxx - sx * sx;
+        if pts.len() < 16 || d.abs() < 1e-9 { return None; }
+        let b = (sw * sxy - sx * sy) / d;
+        Some((b, (sy - b * sx) / sw))
+    };
+    let (b, a) = fit(&pts)?;
+    pts.retain(|&(x, y, _)| (y - (a + b * x)).abs() < 1.0);
+    fit(&pts)
 }
 
 #[cfg(test)]
@@ -305,8 +361,10 @@ mod tests {
     /// `secs` of a four-on-the-floor loop at `bpm`, first kick at `first` s:
     /// a kick (pitch-dropping sine + click) on every beat and, with
     /// `hats`, a loud open hat (decaying noise) on every off-beat.
-    fn groove(bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> {
-        let n = (secs * SR as f64) as usize;
+    fn groove(bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> { groove_at(SR, bpm, first, secs, hats) }
+
+    fn groove_at(sr: u32, bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> {
+        let n = (secs * sr as f64) as usize;
         let mut x = vec![0f32; n];
         let per = 60.0 / bpm;
         let mut lcg: u32 = 7;
@@ -314,24 +372,24 @@ mod tests {
         loop {
             let t0 = first + k as f64 * per;
             if t0 + per >= secs { break; }
-            let s = (t0 * SR as f64).round() as usize;
-            for i in 0..(0.25 * SR as f64) as usize {
-                let t = i as f32 / SR as f32;
+            let s = (t0 * sr as f64).round() as usize;
+            for i in 0..(0.25 * sr as f64) as usize {
+                let t = i as f32 / sr as f32;
                 // Body: a pitch-dropping sine.  Knock: a short 1.5 kHz burst,
                 // where a real kick's click sits (not a broadband spike).
                 let v = (2.0 * std::f32::consts::PI * (50.0 + 110.0 * (-t * 35.0).exp()) * t).sin() * (-t * 14.0).exp()
                       + 0.5 * (2.0 * std::f32::consts::PI * 1500.0 * t).sin() * (-t * 250.0).exp();
                 if s + i < n { x[s + i] += v; }
             }
-            let h = ((t0 + per / 2.0) * SR as f64).round() as usize;
+            let h = ((t0 + per / 2.0) * sr as f64).round() as usize;
             // Open hat: high-passed noise (first difference), ringing ~0.2 s.
             let mut prev = 0f32;
-            for i in 0..(0.2 * SR as f64) as usize {
+            for i in 0..(0.2 * sr as f64) as usize {
                 lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = (lcg >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
                 let hp = noise - prev;
                 prev = noise;
-                if h + i < n { x[h + i] += hats * hp * (-(i as f32) / SR as f32 * 15.0).exp(); }
+                if h + i < n { x[h + i] += hats * hp * (-(i as f32) / sr as f32 * 15.0).exp(); }
             }
             k += 1;
         }
@@ -358,6 +416,27 @@ mod tests {
             // MiniBPM alone was up to ~0.3 off; the grid fit pins it.
             assert!((g.bpm - bpm).abs() < 0.02, "{bpm}: got {}", g.bpm);
             assert!(phase_err_ms(&g, 0.25) < 15.0, "{bpm}: phase {} ms off", phase_err_ms(&g, 0.25));
+        }
+    }
+
+    /// The tempo to a few parts per million, not a thousandth of a BPM:
+    /// SYNC lines the grid up with the master, so a grid 11 ppm fast (the
+    /// old search's 0.001 BPM steps: 120.001337 for an exact 120 at 48 kHz)
+    /// slid the heard beat 0.7 ms a minute off a synced master
+    /// (tools/deckbench/drift.py).  Round and fractional tempos, both rates,
+    /// with off-beat hats.
+    #[test]
+    fn the_tempo_is_exact_to_a_few_ppm() {
+        for (sr, bpm, hats) in [(44_100, 120.0, 0.0), (48_000, 120.0, 0.0), (48_000, 124.0, 1.0),
+                                (44_100, 127.5, 1.0), (48_000, 123.37, 0.5), (44_100, 96.0, 0.0)] {
+            let pcm = groove_at(sr, bpm, 0.2, 90.0, hats);
+            let mut a = BeatAnalyzerImpl::new(sr);
+            a.push(&pcm, sr);
+            let g = a.beat_grid().expect("a grid");
+            let ppm = (g.bpm / bpm - 1.0) * 1e6;
+            // Measured: -3.05 ppm worst (120 at 44.1 kHz, the onset hop's
+            // ~11 ms limiting each peak), the rest under 1; was -16.7.
+            assert!(ppm.abs() < 4.0, "{bpm} BPM at {sr} Hz: {:.6} ({ppm:+.1} ppm, {:+.2} ms/min)", g.bpm, ppm * 0.06);
         }
     }
 
