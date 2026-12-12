@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A synced deck is heard on the beat, not late by the sound card's buffering** (in part). The heard position (and so SYNC's phase, the beats sent on Link and the playhead) counted only OpenDeck's own buffer, never the device's or the sound server's, so a deck whose beats were exactly on the master's was heard 65–79 ms late here, on every platform, since the start. The output now reports its latency from the device's own timestamps. Through PipeWire's ALSA plugin that reports only part of it (13 of ~84 ms here); `OPENDECK_OUTPUT_LATENCY_MS` adds what a device does not report.
+
+### Added
+- **SYNC measured over minutes, by ear as well as on Link** (`make link-drift-suite`, `tools/deckbench/drift.py`): a synced OpenDeck's beats and its recorded audio against a CDJ master, as the desktop, the R36 (WSOLA, 48 kHz, one core, 44.1 kHz files) and Bungee run. It still fails: the audio is late by what PipeWire does not report, and the R36 settings drift about 6 ms a minute in one 60 s run.
+
 ## [0.3.44] — 2026-12-09
 
 ### Fixed

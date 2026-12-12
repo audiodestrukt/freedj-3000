@@ -345,13 +345,19 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
     let failed = Arc::clone(failed);
     let mut fill = src.render();
     let mut rt_asked = false;
+    let (channels, rate) = ((config.channels as usize).max(1), config.sample_rate.0);
     let stream = device
         .build_output_stream::<f32, _, _>(
             &config,
-            move |out: &mut [f32], _info| {
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 // The device thread is cpal's; ask for RT priority from inside
                 // it, once (a syscall, no allocation).
                 if !rt_asked { rt_asked = true; try_realtime("cpal output", 30); }
+                // When this buffer is heard: the device's latency, which the
+                // heard position (and so SYNC and Link) must count.
+                let ts = info.timestamp();
+                let to_play = ts.playback.duration_since(&ts.callback).map_or(0.0, |d| d.as_secs_f64());
+                fill.report_latency(to_play, out.len() / channels, rate);
                 fill.fill(out);
             },
             move |err| {
