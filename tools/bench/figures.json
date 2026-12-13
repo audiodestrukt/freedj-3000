@@ -1,0 +1,276 @@
+{
+  "_note": "Source of the OpenDeck-vs-stock-Pioneer table. Pioneer figures come ONLY from published manuals/spec pages or from measuring a unit from the outside (screen, network, line out); never firmware. A null Pioneer value means not published: measure it (docs/reference/hardware-comparison.md has the procedures). OpenDeck rows with a probe are re-measured by tools/bench/vs_pioneer.py; --write stores the new value and date here.",
+  "rows": [
+    {
+      "id": "beat_jitter",
+      "what": "Link beat timing: sd of the beat interval at one receiver",
+      "unit": "ms",
+      "better": "lower",
+      "readme": true,
+      "pioneer": {
+        "model": "XDJ-1000MK2",
+        "value": 1.33,
+        "text": "1.33 ms",
+        "source": "measured from the network, same receiver and run as ours, 2026-08-26 (CHANGELOG: \"Beat timing at Pioneer's level\")"
+      },
+      "opendeck": {
+        "value": 1.23,
+        "text": "1.23 ms (desktop)",
+        "date": "2026-08-26",
+        "source": "same run; method in docs/PERFORMANCE.md"
+      }
+    },
+    {
+      "id": "sync_drift",
+      "what": "SYNC: heard beat against the master, drift over 90 s",
+      "unit": "ms/min",
+      "better": "lower",
+      "readme": true,
+      "probe": "drift",
+      "pioneer": {
+        "model": "CDJ-3000, XDJ-1000MK2",
+        "value": null,
+        "text": "not published",
+        "source": "to measure: record the unit's line out while it syncs to a master and fit the clicks (tools/deckbench/drift.py does this for OpenDeck)"
+      },
+      "opendeck": {
+        "value": 0.22,
+        "text": "0.22 ms/min worst (desktop +0.06, r36 +0.22, skew -0.03; skew: the master's clock 32 ppm off)",
+        "date": "2026-12-13",
+        "source": "make link-drift-suite (docs/bugfixes/sync-drift-by-ear.md)"
+      }
+    },
+    {
+      "id": "tempo_ppm",
+      "what": "Analysed tempo error on tracks of known tempo",
+      "unit": "ppm",
+      "better": "lower",
+      "readme": true,
+      "probe": "grid",
+      "pioneer": {
+        "model": "rekordbox",
+        "value": null,
+        "text": "not published",
+        "source": "to measure: analyse the same synthetic grooves in rekordbox and read the BPM it exports"
+      },
+      "opendeck": {
+        "value": 3.05,
+        "text": "3.05 ppm worst (1.1 ms of drift over a 6-minute track)",
+        "date": "2026-12-13",
+        "source": "cargo run --release -p opendeck-analysis --example grid_precision"
+      }
+    },
+    {
+      "id": "grid_resolution",
+      "what": "Beat-grid time resolution",
+      "unit": "ms",
+      "better": "lower",
+      "readme": true,
+      "pioneer": {
+        "model": "rekordbox export",
+        "value": 1.0,
+        "text": "1 ms (each beat stored in whole milliseconds)",
+        "source": "Deep Symmetry, rekordbox export analysis, ANLZ beat grid (PQTZ): https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html"
+      },
+      "opendeck": {
+        "value": 0.0208,
+        "text": "one sample (0.021 ms at 48 kHz)",
+        "date": "2026-12-13",
+        "source": "BeatGrid: anchor sample + f64 BPM (crates/types/src/beat.rs)"
+      }
+    },
+    {
+      "id": "max_sample_rate",
+      "what": "Highest sample rate a file can have",
+      "unit": "kHz",
+      "better": "higher",
+      "readme": true,
+      "pioneer": {
+        "model": "CDJ-3000",
+        "value": 96,
+        "text": "96 kHz (XDJ-1000MK2: 48 kHz)",
+        "source": "CDJ-3000 Operating Instructions p.13; XDJ-1000MK2 Operating Instructions p.6"
+      },
+      "opendeck": {
+        "value": 192,
+        "text": "192 kHz tested, converted to the output's rate on load",
+        "date": "2026-12-13",
+        "source": "docs/AUDIO-FORMATS.md"
+      }
+    },
+    {
+      "id": "formats",
+      "what": "File formats",
+      "unit": null,
+      "better": null,
+      "readme": true,
+      "pioneer": {
+        "model": "CDJ-3000",
+        "value": null,
+        "text": "MP3, AAC, WAV, AIFF, ALAC, FLAC; 16/24-bit",
+        "source": "CDJ-3000 Operating Instructions p.13"
+      },
+      "opendeck": {
+        "value": null,
+        "text": "the same, plus Ogg Vorbis, 32-bit and float WAV, 32-bit FLAC",
+        "date": "2026-12-13",
+        "source": "docs/AUDIO-FORMATS.md"
+      },
+      "verdict": "OpenDeck plays more"
+    },
+    {
+      "id": "tempo_step",
+      "what": "Tempo fader step at ±6 %",
+      "unit": "%",
+      "better": null,
+      "readme": true,
+      "pioneer": {
+        "model": "CDJ-3000, XDJ-1000MK2",
+        "value": 0.02,
+        "text": "0.02 % (±10/±16: 0.05 %, WIDE: 0.5 %)",
+        "source": "CDJ-3000 Operating Instructions p.47; XDJ-1000MK2 Operating Instructions p.21"
+      },
+      "opendeck": {
+        "value": null,
+        "text": "continuous; the controller's fader sets the step (a 7-bit MIDI fader at ±6: 0.09 %)",
+        "date": "2026-12-13",
+        "source": "crates/app/src/input.rs fader_to_speed"
+      },
+      "verdict": "depends on the controller"
+    },
+    {
+      "id": "cues",
+      "what": "Hot cues / memory points per track",
+      "unit": null,
+      "better": null,
+      "readme": true,
+      "pioneer": {
+        "model": "CDJ-3000",
+        "value": null,
+        "text": "8 / 10",
+        "source": "CDJ-3000X Operating Instructions p.84 (hot cues); CDJ-3000 Operating Instructions p.85 (10 cue/loop points per track)"
+      },
+      "opendeck": {
+        "value": null,
+        "text": "8 / 10",
+        "date": "2026-12-13",
+        "source": "crates/app/src/lib.rs (memory point limit)"
+      },
+      "verdict": "level"
+    },
+    {
+      "id": "key_shift",
+      "what": "KEY SHIFT",
+      "unit": null,
+      "better": null,
+      "readme": false,
+      "pioneer": {
+        "model": "CDJ-3000",
+        "value": null,
+        "text": "a semitone per touch",
+        "source": "CDJ-3000 Operating Instructions p.70"
+      },
+      "opendeck": {
+        "value": null,
+        "text": "a semitone per press, up to an octave; within 0.13 cents on all three key-lock engines",
+        "date": "2026-11-14",
+        "source": "KEY SHIFT tests (crates/app), commit 42c3f43"
+      },
+      "verdict": "level"
+    },
+    {
+      "id": "load",
+      "what": "Track load to waveform and beat grid (a 5-minute MP3, analysed on the deck)",
+      "unit": "s",
+      "better": "lower",
+      "readme": true,
+      "probe": "load",
+      "pioneer": {
+        "model": "CDJ-3000, XDJ-1000MK2",
+        "value": null,
+        "text": "not published",
+        "source": "to measure: 240 fps video, LOAD press to waveform drawn (procedure 2 in docs/reference/hardware-comparison.md); the unit reads rekordbox's analysis off the stick, OpenDeck analyses the file itself"
+      },
+      "opendeck": {
+        "value": 0.59,
+        "text": "0.59 s to waveform and grid, playable at 0.24 s (desktop, median of 5)",
+        "date": "2026-12-13",
+        "source": "tools/bench/vs_pioneer.py --probes load (desktop, release build, cold cache)"
+      }
+    },
+    {
+      "id": "cue_latency",
+      "what": "CUE press to the deck at the cue (inside the deck, before the sound card)",
+      "unit": "ms",
+      "better": "lower",
+      "readme": false,
+      "pioneer": {
+        "model": "XDJ-1000MK2",
+        "value": null,
+        "text": "not published",
+        "source": "to measure: mic on the button + line out, two channels (procedure 4)"
+      },
+      "opendeck": {
+        "value": 4,
+        "text": "4 ms or less",
+        "date": "2026-10-14",
+        "source": "docs/reference/hardware-comparison.md (CUE row)"
+      }
+    },
+    {
+      "id": "waveform_fps",
+      "what": "Waveform frame rate while playing",
+      "unit": "fps",
+      "better": "higher",
+      "readme": false,
+      "pioneer": {
+        "model": "XDJ-1000MK2",
+        "value": null,
+        "text": "not published (visible flicker)",
+        "source": "to measure: 240 fps video of the screen (procedure 1)"
+      },
+      "opendeck": {
+        "value": 60,
+        "text": "60 fps on a Raspberry Pi 5, 0.12 ms frame jitter",
+        "date": "2026-08-26",
+        "source": "docs/BENCHMARKS.md"
+      }
+    },
+    {
+      "id": "price",
+      "what": "Price",
+      "unit": null,
+      "better": null,
+      "readme": true,
+      "pioneer": {
+        "model": "CDJ-3000",
+        "value": null,
+        "text": "$2,299 at launch (2020)",
+        "source": "Reverb News, \"Pioneer Releases New Flagship CDJ-3000\": https://reverb.com/news/pioneer-releases-new-flagship-cdj-3000"
+      },
+      "opendeck": {
+        "value": null,
+        "text": "free (GPL v2); runs on a computer you already have, or a ~$80 Raspberry Pi 5",
+        "date": "2026-12-13",
+        "source": "COPYING"
+      },
+      "verdict": "—"
+    }
+  ],
+  "agreement": [
+    {
+      "what": "BPM the same as rekordbox's",
+      "text": "98 % of tracks exact, grid phase 1.3 ms median",
+      "date": "2026-11-11",
+      "source": "cargo run --release -p opendeck-app --example analysis_vs_rekordbox -- <stick>"
+    },
+    {
+      "id": "downbeat",
+      "probe": "downbeat",
+      "what": "Beat 1 the same as rekordbox's",
+      "text": "27 of 31 tracks (87 %)",
+      "date": "2026-12-13",
+      "source": "cargo run --release -p opendeck-app --example downbeat_vs_rekordbox (PHRASE_LINK_CACHE)"
+    }
+  ]
+}

@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - `examples/downbeat_vs_rekordbox` (beat 1 against rekordbox's, from the phrase cache) and a "beat 1" column in `examples/analysis_vs_rekordbox` (a whole stick).
+- **OpenDeck against stock Pioneer hardware, measured** (`make bench-vs-pioneer`, `tools/bench/`): re-measures OpenDeck's side on this machine (analysed tempo error on grooves of known tempo, `examples/grid_precision`; load to waveform and grid; beat 1 against rekordbox; SYNC drift by ear) and sets it beside Pioneer's published figures (manuals, spec pages) or a unit measured from the outside. A lead is claimed only with a number on both sides. The table heads the README; sources and what is still to measure on a unit are in `docs/benchmarks-vs-pioneer.md`. The README now leads with the software; the physical builds moved to a short "Hardware (experimental)" note.
 
 ## [0.3.45] — 2026-12-11
 
