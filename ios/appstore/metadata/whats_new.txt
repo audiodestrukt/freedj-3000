@@ -1,5 +1,5 @@
-LINK: two decks that start playing at the same moment (an iPad and a Mac, say) no longer both stay tempo master. One now gives way within a second or two, so SYNC follows the other's pitch again.
+SYNC: a synced deck now stays on the master's beat by ear, not just on the network.
 
-BROWSE: remembers the folder you were in, not just the one you last loaded from, so the next launch opens where you left it, even if iOS closed the app in the background.
-
-CONTROLLERS: a jog turned without a hand on the platter (a controller's outer ring) now nudges the tempo while playing, as on a CDJ; with a hand on it, it scratches as before. New actions to map: reverse and SLIP reverse, the direction lever back at FWD, beat jump back and forward, and QUANTIZE. Tempo faders that send Pitch Bend are supported, and an encoder set finer than one step per tick now adds its ticks up. A controller's beat-loop button no longer ends the loop it just set.
+- The sound is no longer heard late by the device's own audio buffering; SYNC now allows for it.
+- An analysed track's tempo is exact to a few parts per million, so a synced deck no longer slowly slides off the beat over a long blend.
+- SYNC now learns the small clock difference between two devices and holds the phase steadily, instead of letting it drift a few milliseconds and snapping it back.
