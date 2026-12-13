@@ -4137,6 +4137,13 @@ impl DeckApp {
     /// once when a touch comes in.  When to look again, or None with no
     /// host's screen.
     pub(crate) fn frames_tick(&mut self) -> Option<Instant> {
+        // Not on the host's screen (another deck in view, its mixer, a
+        // player that isn't there): a frame's work without drawing it.
+        let watched = match &self.host { Some(Host::Frames(f)) => f.watched(), _ => return None };
+        if !watched {
+            self.headless_tick();
+            return Some(Instant::now() + Duration::from_millis(50));
+        }
         let Some(Host::Frames(f)) = &mut self.host else { return None };
         let touched = f.poll();
         // At most the display rate (60, or 20 drawing in software).
