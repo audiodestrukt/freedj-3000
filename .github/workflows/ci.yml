@@ -53,6 +53,10 @@ jobs:
       - name: Check the clock
         run: tools/ci/check-clock.sh
 
+      # A failed TestFlight upload must not hold back the release (#84).
+      - name: Check the release gates
+        run: tools/ci/check-release-gates.py
+
       - name: Build workspace
         run: cargo build --workspace
 

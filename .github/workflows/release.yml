@@ -134,6 +134,7 @@ jobs:
 
       - name: Release notes
         env:
+          TESTFLIGHT: ${{ needs.ios.outputs.testflight }}
           VERSION: ${{ needs.version.outputs.version }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
@@ -142,6 +143,11 @@ jobs:
           has() { compgen -G "dist/$1" >/dev/null; }
           N=dist/release-notes.md
           echo "OpenDeck $VERSION for every platform. Changes: see [CHANGELOG.md](https://github.com/$REPO/blob/$TAG/CHANGELOG.md)." > $N
+          # #84: the iOS build passed but its TestFlight upload did not.
+          if [ "$TESTFLIGHT" = failed ]; then
+            echo "::warning title=TestFlight::the iOS upload failed; the release is published without it reaching TestFlight"
+            printf '\n> The iOS build of %s did not reach TestFlight (App Store Connect upload failed); the .ipa below is fine.\n' "$VERSION" >> $N
+          fi
           if has 'OpenDeck-*-linux-*.tar.gz'; then cat >> $N <<'MD'
 
           ### Linux (x86_64, aarch64)
