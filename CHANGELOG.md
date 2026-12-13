@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Beat 1 of an analysed track is where the groove comes in, not the file's first beat** (#7). The analyser never looked for the bar: the first beat of the file was always beat 1, so a track that opens on a one- to three-beat pickup (a fill, a vocal, a riser) had every bar line, the phase meter's bar position and the bar numbers sent on Link off by that many beats. Beat 1 is now the first beat where the bass reaches 0.6 × the track's median: on 31 rekordbox-analysed house tracks it agrees with rekordbox's beat 1 on 27 (was 25), and gets 4 of the 6 that open on a pickup. Phrases now start on these bars too. Tracks with a rekordbox grid, and grids set by hand (SHIFT GRID), are unchanged. Cached analyses are redone once (cache v9). SHIFT GRID (CUE) still sets beat 1 by hand where the guess is wrong.
+
+### Added
+- `examples/downbeat_vs_rekordbox` (beat 1 against rekordbox's, from the phrase cache) and a "beat 1" column in `examples/analysis_vs_rekordbox` (a whole stick).
+
 ## [0.3.45] — 2026-12-11
 
 ### Fixed

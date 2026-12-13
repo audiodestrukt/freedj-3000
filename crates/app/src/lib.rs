@@ -8262,6 +8262,89 @@ mod deck_tests {
 
     /// Loading a track never splits it: the split waits until the DJ opens
     /// the stems (here the XDJ's STEMS pad mode), then starts once.
+    /// A WAV at `SR` that opens on a `pickup`-beat clap fill, then a kick
+    /// with a bass note on every beat from there, at `bpm`, first beat at
+    /// `first` s.
+    fn pickup_wav(path: &std::path::Path, bpm: f64, first: f64, pickup: usize, secs: f64) {
+        let n = (SR as f64 * secs) as usize;
+        let mut x = vec![0f32; n];
+        let per = 60.0 / bpm;
+        let mut lcg: u32 = 3;
+        let mut k = 0;
+        while first + (k + 1) as f64 * per < secs {
+            let s = ((first + k as f64 * per) * SR as f64) as usize;
+            for i in 0..(0.3 * SR as f64) as usize {
+                let t = i as f32 / SR as f32;
+                let v = if k < pickup {
+                    lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    0.6 * ((lcg >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * (-t * 30.0).exp()
+                } else {
+                    (std::f32::consts::TAU * (50.0 + 110.0 * (-t * 35.0).exp()) * t).sin() * (-t * 14.0).exp()
+                        + 0.3 * (std::f32::consts::TAU * 1500.0 * t).sin() * (-t * 250.0).exp()
+                };
+                if s + i < n { x[s + i] += 0.4 * v; }
+            }
+            k += 1;
+        }
+        let mut d = Vec::with_capacity(n * 4);
+        for v in x { let v = (v.clamp(-1.0, 1.0) * 30_000.0) as i16; d.extend_from_slice(&v.to_le_bytes()); d.extend_from_slice(&v.to_le_bytes()); }
+        let mut f = Vec::new();
+        f.extend_from_slice(b"RIFF"); f.extend_from_slice(&(36 + d.len() as u32).to_le_bytes()); f.extend_from_slice(b"WAVEfmt ");
+        f.extend_from_slice(&16u32.to_le_bytes()); f.extend_from_slice(&1u16.to_le_bytes()); f.extend_from_slice(&2u16.to_le_bytes());
+        f.extend_from_slice(&SR.to_le_bytes()); f.extend_from_slice(&(SR * 4).to_le_bytes()); f.extend_from_slice(&4u16.to_le_bytes());
+        f.extend_from_slice(&16u16.to_le_bytes()); f.extend_from_slice(b"data"); f.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        f.extend_from_slice(&d);
+        std::fs::write(path, f).unwrap();
+    }
+
+    /// Load `wav` through the loader into deck `d`, the whole stream.
+    fn stream_into(d: &mut DeckApp, wav: &std::path::Path, cache: &std::path::Path) {
+        let prep = Prep { deck_sr: SR, deck_ch: 2, auto_cue: true, auto_cue_level_db: -48.0,
+                          cache_dir: cache.to_path_buf(), link: None, load_gen: Arc::new(AtomicU64::new(0)), gen: 0,
+                          spawn: spawn::threads() };
+        let (tx, rx) = mpsc::channel();
+        DeckApp::prepare_local(prep, wav.to_path_buf(), None, &tx).unwrap();
+        drop(tx);
+        for m in rx {
+            match m {
+                LoadMsg::Ready(p) => d.apply_prepared(p).unwrap(),
+                LoadMsg::Grow(g) => d.apply_grow(g),
+                LoadMsg::Failed(e) => panic!("{e:#}"),
+            }
+        }
+    }
+
+    /// #7: a track that opens on a two-beat fill loads with bar 1 where the
+    /// kick comes in, as the deck counts it (the beat numbers on the screen
+    /// and sent on Link) and as a peer reads the grid from us; a second load
+    /// from the analysis cache gets the same bars.  Before, the file's first
+    /// beat was always beat 1, so every bar line sat two beats early.
+    #[test]
+    fn a_track_with_a_pickup_counts_bar_one_where_the_groove_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("pickup.wav");
+        let (bpm, first) = (124.0, 0.3);
+        pickup_wav(&wav, bpm, first, 2, 40.0);
+        let land = first + 2.0 * 60.0 / bpm;
+        let bar_beat = |d: &DeckApp, t: f64| {
+            let g = d.beat_grid.as_ref().expect("an analysed grid");
+            let per = 60.0 * SR as f64 / g.bpm;
+            let k = ((t * SR as f64 - g.anchor_sample as f64) / per).round() as i64;
+            ((k + g.downbeat_offset as i64).rem_euclid(4) + 1) as u8
+        };
+        let cache = dir.path().join("cache");
+        for pass in ["analysed", "from the cache"] {
+            let mut d = deck(2.0);
+            stream_into(&mut d, &wav, &cache);
+            assert_eq!(bar_beat(&d, land), 1, "{pass}: bar 1 on the first kick");
+            assert_eq!(bar_beat(&d, first), 3, "{pass}: the fill counts in as 3, 4");
+            let g = d.beat_grid.clone().unwrap();
+            let served = opendeck_mediaserver::grid_beats(g.anchor_sample, g.bpm, g.downbeat_offset, SR, (40.0 * SR as f64) as u64);
+            let at_land = served.iter().min_by_key(|b| (b.2 as i64 - (land * 1000.0) as i64).abs()).unwrap();
+            assert_eq!(at_land.0, 1, "{pass}: a peer reading our grid sees bar 1 there too");
+        }
+    }
+
     #[test]
     fn a_split_waits_for_the_stems_to_be_opened() {
         let _decks = stemdclient::TEST_DECKS.lock().unwrap_or_else(|e| e.into_inner());
