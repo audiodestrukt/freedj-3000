@@ -8968,6 +8968,47 @@ mod deck_tests {
         (start, d.at())
     }
 
+    /// #83: a loop running, every reading of the heard position, taken every
+    /// millisecond across four wraps, stays inside [IN, OUT]: the screen's
+    /// (`heard_pos`), Link's running estimate (`PlayheadEstimate`), and the
+    /// cursor-less-queue figure Link sends while paused and DVS starts from
+    /// (`audio::heard_sample`).  Right after a wrap the cursor is back at IN
+    /// with the loop's tail still queued; a plain subtraction lands before IN.
+    #[test]
+    fn every_heard_position_stays_in_the_loop_across_wraps() {
+        let mut d = deck(30.0);
+        d.send(C::Play);
+        d.run(1.0);
+        let (start, out) = manual_loop(&mut d, 0.5);
+        assert!(looping(&d));
+        let (ls, le) = (d.audio.loop_start.load(Ordering::Relaxed), d.audio.loop_end.load(Ordering::Relaxed));
+        let mut est = prodj::PlayheadEstimate::default();
+        let lp = Some((ls / 2, le / 2));
+        let (mut last, mut worst) = (Instant::now(), [0.0f64; 3]);
+        // Link's estimate runs from PLAY, its average of what is queued
+        // settled; started here it needs a moment first.
+        let (t0, warm) = (Instant::now(), Duration::from_millis(500));
+        while t0.elapsed() < warm + Duration::from_secs(2) {    // four times round
+            std::thread::sleep(Duration::from_millis(1));
+            let raw = d.audio.position.load(Ordering::Relaxed);
+            let fl = d.audio.in_flight.load(Ordering::Relaxed);
+            let step = last.elapsed().as_secs_f64() * SR as f64;
+            last = Instant::now();
+            est.update(raw / 2, fl as f64 / 2.0, lp, step, SR);
+            let sample = audio::heard_sample_in(raw, fl, false, Some((ls, le)));
+            let readings = [d.heard_pos(raw, fl) / 2.0, est.frames, sample as f64 / 2.0];
+            for (i, f) in readings.iter().enumerate() {
+                let s = f / SR as f64;
+                // Outside by how much (s); a frame's rounding allowed.
+                let off = (start - s).max(s - out).max(0.0);
+                if t0.elapsed() > warm { worst[i] = worst[i].max(off); }
+            }
+        }
+        for (i, name) in ["screen", "Link estimate", "heard_sample"].iter().enumerate() {
+            assert!(worst[i] < 0.002, "{name} left the loop {start:.3}..{out:.3} by {:.1} ms", worst[i] * 1000.0);
+        }
+    }
+
     fn stays_inside(d: &mut DeckApp, start: f64, out: f64, secs: f64) {
         let t0 = Instant::now();
         while t0.elapsed().as_secs_f64() < secs {
@@ -9101,10 +9142,7 @@ mod deck_tests {
         d.send(C::SlipToggle);                                // SLIP off
         d.send(C::Reloop);
         assert!(!looping(&d));
-        // Let the audio already in flight play out first: right after a
-        // wrap the heard-position estimate dips below the loop's start for
-        // as long as the ring holds (it ignores the wrap; ~70 ms at 1x).
-        d.run(0.15);
+        d.tick();                                             // read straight away (#83: no wait)
         assert!(d.at() >= start - 0.1 && d.at() <= out + 0.3, "stays in the loop's span {start:.3}..{out:.3}: {:.3}", d.at());
     }
 

@@ -1892,7 +1892,9 @@ impl ProDjSender {
                             // still queued.
                             let frames = if playing && est_frames >= 0.0 { est_frames } else {
                                 let pos = st.position.load(Ordering::Relaxed);
-                                (crate::audio::heard_sample(pos, st.in_flight.load(Ordering::Relaxed), reverse) / ch) as f64
+                                let lp = st.loop_active.load(Ordering::Relaxed).then(|| (
+                                    st.loop_start.load(Ordering::Relaxed), st.loop_end.load(Ordering::Relaxed)));
+                                (crate::audio::heard_sample_in(pos, st.in_flight.load(Ordering::Relaxed), reverse, lp) / ch) as f64
                             };
                             let pkt = me.build_abs_position(
                                 (total as f64 / sr) as u32,

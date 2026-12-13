@@ -1106,6 +1106,19 @@ pub(crate) fn heard_sample(pos: u64, in_flight: u64, reverse: bool) -> u64 {
     if reverse { pos.saturating_add(in_flight) } else { pos.saturating_sub(in_flight) }
 }
 
+/// `heard_sample` with a loop `[ls, le)` running (samples): a cursor inside
+/// it has already wrapped while the loop's tail is still queued, so walk
+/// back (forward, in reverse) round the loop, not out of it (#83).
+pub(crate) fn heard_sample_in(pos: u64, in_flight: u64, reverse: bool, lp: Option<(u64, u64)>) -> u64 {
+    let h = if reverse { pos as i128 + in_flight as i128 } else { pos as i128 - in_flight as i128 };
+    match lp {
+        Some((ls, le)) if le > ls && pos >= ls && pos <= le && (h < ls as i128 || h >= le as i128) => {
+            (ls as i128 + (h - ls as i128).rem_euclid((le - ls) as i128)) as u64
+        }
+        _ => heard_sample(pos, in_flight, reverse),
+    }
+}
+
 /// Where a relative jump lands: the source sample heard at the first of the
 /// `unplayed` output frames (the decoder's cursor `pos`, less (more, in
 /// reverse) the queued
@@ -2821,6 +2834,13 @@ mod reverse_tests {
         assert_eq!(heard_sample(10_000, 1_500, false), 8_500);
         assert_eq!(heard_sample(10_000, 1_500, true), 11_500);
         assert_eq!(heard_sample(1_000, 1_500, false), 0, "not before the track");
+        // #83: inside a loop [10_000, 20_000) the walk back goes round it.
+        let lp = Some((10_000, 20_000));
+        assert_eq!(heard_sample_in(10_500, 1_500, false, lp), 19_000, "the loop's tail, not before IN");
+        assert_eq!(heard_sample_in(12_000, 1_500, false, lp), 10_500, "no wrap in flight: as before");
+        assert_eq!(heard_sample_in(19_000, 1_500, true, lp), 10_500, "reverse: round from OUT to IN");
+        assert_eq!(heard_sample_in(5_000, 1_500, false, lp), 3_500, "a cursor outside the loop is not wrapped");
+        assert_eq!(heard_sample_in(10_500, 1_500, false, None), 9_000, "no loop: plain");
     }
 
     /// A quantized turn goes to the grid point nearest what is heard.
