@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Several plugin decks in one host each hear their players.** The plugin's decks each bound Link's ports themselves, so a player's status (sent to the host's address) reached whichever deck's socket the kernel picked: a FOLLOW deck in Overdeck with two decks never loaded its player's track. The plugin now shares one socket per port among its decks, as the dual deck does.
+
 ### Added
 - **The plugin draws its screen into a host's with no window system.** In a host that shows decks' screens (Overdeck's display contract, `OVERDECK_DISPLAY`) on a machine with no X11 or Wayland, such as a handheld under KMSDRM, the deck loop now runs without winit and still draws each deck's screen off-screen. Where wgpu can't open the GPU (it panics on the R36S's libmali EGL; the panic is now caught), the plugin's new `sdl` feature draws it with SDL's software renderer, at 20 frames a second. `OPENDECK_RENDERER=sdl` picks software directly. On an R36S inside Overdeck the deck's screen shows on the handheld's while it plays: CLEAN, 0 gaps, p99 33–38% of the callback budget. Before, with no window system, the deck loop did not start at all.
 

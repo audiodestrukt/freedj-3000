@@ -6935,6 +6935,12 @@ impl DeckHost {
 
     fn start() -> Result<DeckHost> {
         renderer::primary_backends_only();
+        // A host may add several decks: Link players behind one address,
+        // so one socket per port with every packet to each, as the dual
+        // deck does (prodj::share_ports). Otherwise a peer's unicast (its
+        // status, which FOLLOW loads from) reaches whichever deck's socket
+        // the kernel picks, and a FOLLOW deck can miss its player for good.
+        prodj::share_ports();
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let (ptx, prx) = mpsc::channel();
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
