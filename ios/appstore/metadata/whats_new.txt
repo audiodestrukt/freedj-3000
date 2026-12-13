@@ -1,5 +1,7 @@
-SYNC: a synced deck now stays on the master's beat by ear, not just on the network.
+OpenDeck DJ 1.0.
 
-- The sound is no longer heard late by the device's own audio buffering; SYNC now allows for it.
-- An analysed track's tempo is exact to a few parts per million, so a synced deck no longer slowly slides off the beat over a long blend.
-- SYNC now learns the small clock difference between two devices and holds the phase steadily, instead of letting it drift a few milliseconds and snapping it back.
+- Your cues are kept: hot cues and memory points you set are saved for each track and are back the next time you load it. Your music files are never changed.
+- Beat 1 is where the groove comes in, so bar lines, the phase meter and the bar count are right on tracks that open with a short pickup.
+- SYNC stays on the beat by ear, not just on the network: it allows for the device's own audio delay, analysed tempos are exact, and it learns the small clock difference between two devices instead of drifting and snapping back.
+- The sound comes back by itself after headphones, AirPlay or Bluetooth are switched, a call ends, or iOS resets its audio.
+- Inside a loop, the position other players see stays in the loop.
