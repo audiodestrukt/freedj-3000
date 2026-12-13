@@ -71,7 +71,8 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 **Playing**
 - PLAY / CUE with hold-to-preview and back-cue; AUTO CUE with a level setting.
 - Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate) in
-  rekordbox's colours, and memory cues.
+  rekordbox's colours, and memory cues; the ones you set are kept per track
+  across launches.
 - Loops: IN / OUT (IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP,
   QUANTIZE for cues and loops.
 - SLIP: loops, held hot cues and scratches; the track runs on underneath.
@@ -114,9 +115,8 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
     playhead.
   - 🧪 A stemd server, so CDJ-3000s running cdj3k-mods get stems split by
     OpenDeck; and a stemd client for stems from a GPU box.
-- 📋 rekordbox's colour waveforms, cue comments on screen, OpenDeck cues
-  saved across launches, OneLibrary sticks, sorting / TRACK FILTER / KEY
-  SYNC.
+- 📋 rekordbox's colour waveforms, cue comments on screen, OneLibrary
+  sticks, sorting / TRACK FILTER / KEY SYNC.
 
 **Analysis** (for tracks rekordbox has not analysed)
 - BPM and beat grid: 222 of 226 tempos exact on a test stick, grids a median
@@ -191,7 +191,6 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 - rekordbox's colour waveforms, read from sticks and passed through to CDJs
   (its hot cue colours and loops already are).
 - A set of test sticks covering everything rekordbox writes.
-- Cues set on OpenDeck saved across launches.
 - The remaining CDJ-3000 screen work:
   [docs/TODO-cdj-3000.md](docs/TODO-cdj-3000.md).
 - Mods: OpenDeck as an engine, with the CDJ-3000 and XDJ-1000MK2 players

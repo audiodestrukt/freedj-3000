@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Cues set on OpenDeck are kept across launches** (#65). Hot cues A–H and memory points set or deleted on the deck are saved per track (`cues.json` in the app data folder, beside the hand-adjusted grids) and are back the next time the track loads, on any platform. On a rekordbox stick track, a pad set on the deck stays plain and the stick's other cues keep their colours, comments and loops. A player browsing OpenDeck sees them too, with the track loaded or not. The audio files and the stick are never written. Positions are kept in seconds, so they land in the same place at another sample rate.
+
 ### Fixed
 - **Beat 1 of an analysed track is where the groove comes in, not the file's first beat** (#7). The analyser never looked for the bar: the first beat of the file was always beat 1, so a track that opens on a one- to three-beat pickup (a fill, a vocal, a riser) had every bar line, the phase meter's bar position and the bar numbers sent on Link off by that many beats. Beat 1 is now the first beat where the bass reaches 0.6 × the track's median: on 31 rekordbox-analysed house tracks it agrees with rekordbox's beat 1 on 27 (was 25), and gets 4 of the 6 that open on a pickup. Phrases now start on these bars too. Tracks with a rekordbox grid, and grids set by hand (SHIFT GRID), are unchanged. Cached analyses are redone once (cache v9). SHIFT GRID (CUE) still sets beat 1 by hand where the guess is wrong.
 

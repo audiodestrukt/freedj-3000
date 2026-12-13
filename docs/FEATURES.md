@@ -36,7 +36,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Sorting, TRACK FILTER, KEY SYNC (CDJ-3000 screen) | 📋 | — |
 | From rekordbox sticks: hot cue colours, memory cue colours and comments, read from the `.EXT` (USB and LINK) and passed on to CDJs | ✅ byte-built tests; a CDJ-3000 (emulator) draws the colours | All |
 | From rekordbox sticks, local or on a linked player: hot loops as loops (the pad starts the loop), memory loops (CALL sets the loop RELOOP enters), both served on to other players as loops; rekordbox's phrases on screen | ✅ | All |
-| From rekordbox sticks: its colour waveforms on load (today OpenDeck shows its own analysis), cue comments on screen; cues set on OpenDeck saved across launches | 📋 | — |
+| From rekordbox sticks: its colour waveforms on load (today OpenDeck shows its own analysis), cue comments on screen | 📋 | — |
 | OneLibrary sticks (rekordbox's new encrypted USB library, read by the CDJ-3000X); today OpenDeck reads the Device Library (`export.pdb`) that rekordbox 7.2.11+ writes alongside it | 📋 | — |
 
 ## Analysis
@@ -60,7 +60,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Feature | Status | Where |
 |---|---|---|
 | PLAY / CUE with hold-to-preview and back-cue, AUTO CUE (with level setting) | ✅ | All |
-| Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate), memory cues; rekordbox's hot cue colours on pads and waveforms | ✅ | All |
+| Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate), memory cues; rekordbox's hot cue colours on pads and waveforms; cues set on OpenDeck kept per track across launches (`cues.json`; the file and the stick are never written) | ✅ | All |
 | Loops: manual IN / OUT (IN sets the cue point too, as IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP | ✅ | All |
 | Direction lever: REV, SLIP REV (on the grid with QUANTIZE); BEAT JUMP and QUANTIZE values; WAVEFORM CURRENT POSITION (CENTER / LEFT) | ✅ | All |
 | QUANTIZE for cues and loops | ✅ | All |
@@ -115,7 +115,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Takes tempo master by itself when playing with no master on the network (2 s), as a CDJ does; two that took it at once settle on one within a second or so | ✅ unit tests; two OpenDecks pressing PLAY together over a 150 ms link (`make link-pair-suite`); CDJ behaviour seen on the emulator | All |
 | WAVEFORM view ("stacked waveform") on our CDJ-3000 screen: the tempo master's waveform, beat grid and loop above ours, fetched from its database; INFO tabs per player; MASTER PLAYER while we are master | ✅ a real CDJ-3000 (fw 6.66, PR #54) and the emulator | All (CDJ-3000 screen) |
 | As tempo master, our waveform in other CDJ-3000s' WAVEFORM view ("stacked waveform"): they fetch our waveform, grid and cues on each track we load | ✅ two emulated CDJ-3000s (2026-11-20); real unit untested | All |
-| Serve our own music to other decks (metadata, grid, waveforms, art, hot and memory cues: the loaded track's as set on OpenDeck, every other track's from a rekordbox export on the served stick; OpenDeck's own cues on other tracks are not saved yet, #65) | ✅ OpenDeck→OpenDeck; a CDJ-3000 lists, browses (ARTIST, ALBUM, TRACK, PLAYLIST, FILE NAME, with PREVIEW, BPM and KEY columns), loads and plays it with its waveforms, shows the hot cues (A–H) and memory cues set on OpenDeck, and its hot cue pads jump to them (emulator, 2026-11-14); a stick's rekordbox cues for any track: end-to-end test over dbserver, not yet on a unit; Deckbench reads OpenDeck's waveform and grid (`make deckbench`); XDJ untested | All |
+| Serve our own music to other decks (metadata, grid, waveforms, art, hot and memory cues: the loaded track's as set on OpenDeck, every other track's as last set on OpenDeck, else from a rekordbox export on the served stick) | ✅ OpenDeck→OpenDeck; a CDJ-3000 lists, browses (ARTIST, ALBUM, TRACK, PLAYLIST, FILE NAME, with PREVIEW, BPM and KEY columns), loads and plays it with its waveforms, shows the hot cues (A–H) and memory cues set on OpenDeck, and its hot cue pads jump to them (emulator, 2026-11-14); a stick's rekordbox cues for any track: end-to-end test over dbserver, not yet on a unit; Deckbench reads OpenDeck's waveform and grid (`make deckbench`); XDJ untested | All |
 | The playing track's metadata, grid, waveforms and phrases answer a lookup by the ID our status names, from the moment it loads, wherever the file came from (for other players and Pro DJ Link lighting controllers) | ✅ unit-tested; lighting hardware untested | All |
 | CDJ-3000 Absolute Position packets (playhead ms, length, pitch, BPM every 30 ms on 50001, to each device as a CDJ-3000 sends them) for lighting / video / timecode tools | ✅ measured on a test network; untested with the tester's tool | All |
 | Works over Wi-Fi or ethernet; survives iOS backgrounding | ✅ | All |
