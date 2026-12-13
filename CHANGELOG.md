@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Deck flip: a two-waveform view** (`--flip-view waveforms`, or `OPENDECK_FLIP_VIEW`). On a multi-layer deck (`--deck-b`), the two decks on screen get a waveform each, of equal height, with its own overview and a header line with its letter, title, time, tempo and pitch. The lower letter is on top with its overview above it; the other deck's overview is below, so the two waveforms meet in the middle. A flip moves the controls, not the waveforms: the deck in front has the lit header and the white playhead, and the jog, the screen's keys and a one-deck controller drive it (a two-deck controller's B side still drives B). A tap on the other deck's half flips to it, as do TAB and F1-F4. `--flip-view meter` (the default) keeps the main screen with the other deck in the WAVEFORM strip, as a Link player is shown. While a touch panel is open, or on a list screen, the screen is the unit's as before.
+- **Both decks out of one multi-output interface** (`--audio-channels 3-4`, `--audio-channels-b 3-4`, `OPENDECK_AUDIO_CHANNELS`): a deck plays out of that stereo pair and leaves the interface's other outputs silent, so layer A on 1-2 and layer B on 3-4 go to two mixer channels from one sound card. An interface without those outputs is an error, never a fall back to 1-2.
+
 ## [1.0.0] — 2026-12-13
 
 OpenDeck 1.0: the deck keeps your cues, finds beat 1, stays on the beat by ear when synced, and keeps its sound through output changes on every platform.

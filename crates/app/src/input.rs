@@ -54,6 +54,9 @@ pub enum UiEvent {
     ZoomStep(i32),
     /// Toggle the ZOOM / GRID ADJUST mode indicator.
     ZoomGridMode,
+    /// A multi-layer deck: the screen's controls to the other deck shown
+    /// (a tap on its waveform in the two-waveform view).
+    FlipOther,
     /// Phase-meter slot: 4-box beat display ↔ master alignment ticks.
     PhaseMeterView,
     /// Select the source column key: LINK or the local file/USB.

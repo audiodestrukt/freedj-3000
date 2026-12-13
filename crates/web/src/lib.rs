@@ -117,6 +117,8 @@ pub fn start() {
         host: None,
         follow: None,
         audio_device: None,
+        audio_channels: None,
+        flip_view: None,
         layer: None,
     };
     let events: EventSlot = Arc::new(Mutex::new(None));

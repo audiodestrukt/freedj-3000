@@ -33,6 +33,51 @@ It is a deck, not a mixer: the layers go out as two decks do, each to its own
 sound card (`--audio-device-b`) or both to one, where the sound server sums
 them. There is no crossfader and no level control between them.
 
+## Two views of the flip (`--flip-view`)
+
+2026-12-13, Dan: flip "between beat-meter view and the main view and also a
+view that has 2 equal height waveforms with overview", chosen by a flag.
+
+- **`meter`** (the default): the main screen, the layer behind in the
+  WAVEFORM view over the waveform (the beat meter's slot), as a Link
+  player is shown there.
+- **`waveforms`**: the region from the waveform field down to the overview's
+  ruler is split into two panels of equal height
+  (`cdj3000::split_panels`), mirrored about the middle: the top one reads
+  header, overview, waveform; the bottom one waveform, overview, header,
+  so the waveforms meet where the eye matches beats. The lower letter is
+  on top. The info block's readouts go into each deck's header (letter,
+  title, time, BPM, pitch; SYNC in blue, the master's badge orange);
+  QUANTIZE, KEY and MT are not shown in this view yet.
+
+  The deck in front draws as always through the renderer's main slot, its
+  layout moved into its half (`cdj3000::split_layout`: ticks inside the
+  waveform's edges, cues, loop, playhead, ZOOM, needle search on its own
+  overview). The other deck is the renderer's second slot, as on a
+  handheld's panel (`DualDeck::feed_peer` → `PeerKey::Local`), with its
+  own overview. A flip moves the controls, not the waveforms: the front
+  deck's header is lit, its playhead white, the other's grey. A tap on the
+  other half sends `UiEvent::FlipOther` (`Flip::Other`: the layer shown).
+  The view is the playback screen's only: with a touch panel open (its key
+  row needs the field), on a list screen, or on a handheld's panel, the
+  screen is the unit's.
+
+Controls are unchanged: one-deck controllers (wired to A) follow the front
+layer, a two-deck controller's B side drives B.
+
+### Two outputs from one interface
+
+`--audio-channels-b 3-4` (and `--audio-channels` for A, or
+OPENDECK_AUDIO_CHANNELS) puts a layer on one stereo pair of a multi-output
+interface. The deck renders stereo; the output callback places it on the
+pair and zeroes the other channels (`audio_cpal::scatter_pair`), so two
+streams on one device sum without touching. That needs a host that lets
+two streams share a device: CoreAudio and PipeWire do; a bare ALSA `hw:`
+device opened by the first layer is busy for the second (use the sound
+server's device). An interface with fewer outputs than the pair is an
+error. Not on iOS yet (its session would need the extra output channels
+asked for).
+
 ## How the flip works
 
 The player-crate plan says two players in one screen needs phase 0 (lifting
@@ -105,7 +150,11 @@ is what dual output is for.
   controls mapped to deck B (a two-deck controller's B side) still drive B.
   Their LEDs show the deck they are wired to, not the front one.
 - The layer behind does not show its loop in the strip (`active_loop`).
-- On the iPad and phone there is no TAB; a touch control is needed.
+- On the iPad and phone there is no TAB; in the two-waveform view a tap on
+  the other deck flips, in the meter view a touch control is still needed.
+  The dual deck itself is desktop-only (`run_dual`).
+- The two-waveform view is the CDJ-3000 screen's; the XDJ screen keeps the
+  meter view.
 
 ## On the SDL renderer (handhelds)
 

@@ -1080,6 +1080,10 @@ struct DeckApp {
     /// Last frame laid out a handheld's panel: the layer behind goes there,
     /// not in the WAVEFORM strip as well.
     handheld_panel: bool,
+    /// A multi-layer deck's view of the layer behind (`--flip-view`).
+    flip_view: FlipView,
+    /// This layer's letter in a multi-layer deck (None on its own).
+    layer_letter: Option<char>,
     /// Last-seen audio glitch counters, to log only on change.
     prev_underruns: u64,
     prev_drops:     u64,
@@ -1489,6 +1493,8 @@ impl DeckApp {
             link_peer_cols: None,
             link_peer_clock: None,
             handheld_panel: false,
+            flip_view:      FlipView::Meter,
+            layer_letter:   None,
             flip_requested: None,
         }
     }
@@ -2114,6 +2120,7 @@ impl DeckApp {
             }
             Event::Deck(other) => log::info!("unhandled deck event {other:?}"),
 
+            Event::Ui(UiEvent::FlipOther) => { self.flip_requested = Some(Flip::Other); self.request_redraw(); }
             Event::Ui(UiEvent::TimeMode) => {
                 self.remain_mode = !self.remain_mode;
                 log::info!("time display → {}", if self.remain_mode { "REMAIN" } else { "TIME" });
@@ -4551,7 +4558,11 @@ impl DeckApp {
         };
         // The other deck for a handheld's panel (laid out last frame): the
         // dual deck's layer behind, handed in, else a Link player's.
-        let peer_deck = if self.handheld_panel { self.peer_deck.take().or_else(|| self.link_peer()) } else { self.peer_deck = None; None };
+        let peer_deck = if self.handheld_panel { self.peer_deck.take().or_else(|| self.link_peer()) }
+                        else if self.split_wanted() { self.peer_deck.take() }
+                        else { self.peer_deck = None; None };
+        // This layer as its own half of the two-waveform view shows it.
+        let own_peer = self.layer_letter.filter(|_| peer_deck.is_some() && !self.handheld_panel && self.split_wanted()).map(|me| (me, self.as_peer(me)));
         let _t_snap = Instant::now();
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
@@ -4648,8 +4659,21 @@ impl DeckApp {
         let lay  = screen::layout(screen_rect);
         if cdj && self.frame_count == 0 { cdj3000::panel_from_env(&self.egui_ctx); }
         // A touch panel or GRID ADJUST's key row shrinks the waveform field.
-        let lay3k = cdj.then(|| cdj3000::layout(screen_rect,
-            cdj3000::panel(&self.egui_ctx) != cdj3000::Panel::None || self.zoom_grid_mode));
+        let panel_open = cdj && (cdj3000::panel(&self.egui_ctx) != cdj3000::Panel::None || self.zoom_grid_mode);
+        let mut lay3k = cdj.then(|| cdj3000::layout(screen_rect, panel_open));
+        // A multi-layer deck's two-waveform view (--flip-view waveforms):
+        // the playback screen only, and not while a touch panel needs the
+        // field (it is the unit's screen then, the other deck in its strip).
+        let split = (!panel_open && !self.handheld_panel && matches!(self.screen_mode, ScreenMode::Playback | ScreenMode::Perform))
+            .then_some(()).and(lay3k.as_mut()).zip(peer_deck.as_ref()).zip(own_peer);
+        let split_other = match split {
+            Some(((l, other), (me, own))) => {
+                let on_top = other.badge.chars().next().is_none_or(|o| me < o);
+                cdj3000::split_layout(l, on_top, own, other.clone());
+                l.split.as_ref().map(|sp| sp.other)
+            }
+            None => None,
+        };
         let px   = |r: egui::Rect| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp];
         let perform = self.screen_mode == ScreenMode::Perform;
         // PERFORM shrinks the enlarged waveform to a strip above the pads.
@@ -4673,8 +4697,9 @@ impl DeckApp {
         self.handheld_panel = handheld.is_some();
         let peer_layout = handheld.map(cdj3000::peer_panel_layout);
         let main_secs = Self::cols_for(self.settings.skin, self.zoom_level) * opendeck_analysis::waveform::HOP_SIZE as f32 / self.audio.sample_rate.max(1) as f32;
-        let peer = match (&peer_layout, &peer_deck) {
-            (Some(l), Some(d)) => Some(peer_frame(d, px(l.wave), px(l.overview), main_secs)),
+        let peer = match (&peer_layout, &peer_deck, &split_other) {
+            (Some(l), Some(d), _) => Some(peer_frame(d, px(l.wave), px(l.overview), main_secs)),
+            (None, Some(d), Some(o)) => Some(peer_frame(d, px(o.wave), px(o.overview), main_secs)),
             _ => None,
         };
         let vp   = renderer::Viewports { wave: px(wave_rect), overview: px(over_rect), dim_played: self.remain_mode, cdj: lay3k.is_some(), light: self.settings.light, peer };
@@ -5457,6 +5482,9 @@ impl DeckApp {
     }
 
     /// This deck as the other one's panel shows it (`badge` A or B).
+    /// The two-waveform view is this layer's way of showing the one behind.
+    fn split_wanted(&self) -> bool { self.flip_view == FlipView::Waveforms && self.layer_letter.is_some() }
+
     fn as_peer(&self, badge: char) -> snapshot::PeerDeck {
         let sr = self.audio.sample_rate.max(1) as f64;
         let fader = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
@@ -5666,9 +5694,40 @@ struct DualDeck {
     other:  usize,
 }
 
-/// Where to move the screen: the next layer, the one before, or layer `i`.
+/// How a multi-layer deck shows the layer behind the one in front.
+/// `--flip-view meter|waveforms`, OPENDECK_FLIP_VIEW.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FlipView {
+    /// The main screen, the layer behind in the WAVEFORM view over the
+    /// waveform (the beat meter's slot): as a Link player is shown.
+    #[default]
+    Meter,
+    /// Two waveforms of equal height, each with its overview: the lower
+    /// letter on top, its overview above it, the other's below, so the two
+    /// waveforms meet in the middle.  A flip moves the controls, not the
+    /// waveforms; the deck in front is lit.
+    Waveforms,
+}
+
+impl FlipView {
+    pub fn parse(v: &str) -> Option<FlipView> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "meter" | "beat-meter" | "beatmeter" | "strip" => Some(FlipView::Meter),
+            "waveforms" | "waves" | "equal" | "split" | "two" => Some(FlipView::Waveforms),
+            _ => None,
+        }
+    }
+
+    /// The flag's, else OPENDECK_FLIP_VIEW's, else the meter.
+    fn chosen(flag: Option<FlipView>) -> FlipView {
+        flag.or_else(|| std::env::var("OPENDECK_FLIP_VIEW").ok().as_deref().and_then(FlipView::parse)).unwrap_or_default()
+    }
+}
+
+/// Where to move the screen: the next layer, the one before, layer `i`, or
+/// the one shown behind (the other of the pair on screen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Flip { Next, Back, To(usize) }
+pub(crate) enum Flip { Next, Back, To(usize), Other }
 
 impl DualDeck {
     fn new(decks: Vec<DeckApp>) -> DualDeck {
@@ -5761,6 +5820,19 @@ impl DualDeck {
     fn feed_peer(&mut self) {
         let behind = letter(self.other);
         let (front, back) = self.layers();
+        if front.split_wanted() && !front.handheld_panel {
+            // The two-waveform view: the layer behind in the renderer's
+            // second slot, beside this one; not in the meter slot as well.
+            let key = PeerKey::Local(back.path.clone(), back.waveform.len());
+            if front.peer_key.as_ref() != Some(&key) {
+                if let Some(r) = front.renderer.as_mut() { r.set_peer(Some((&back.waveform, back.rb_rgb.clone()))); }
+                front.peer_key = Some(key);
+            }
+            front.peer_deck = Some(back.as_peer(behind));
+            front.local_peer = None;
+            front.peer_playing = back.audio.playing.load(Ordering::Relaxed);
+            return;
+        }
         if front.handheld_panel {
             // Deck flip: a player coming in over Link (plug the cable in
             // and the XDJ appears) takes the panel; with none (or the cable
@@ -5809,11 +5881,17 @@ pub(crate) fn flip_key(code: KeyCode, shift: bool) -> Option<Flip> {
 }
 
 impl DualDeck {
-    fn flip_by(&mut self, f: Flip) {
+    fn flip_by(&mut self, f: Flip) { let to = self.target(f); self.flip_to(to); }
+
+    /// The layer a flip goes to.
+    fn target(&self, f: Flip) -> usize {
+        let n = self.decks.len();
         match f {
-            Flip::Next => self.flip(),
-            Flip::Back => self.flip_back(),
-            Flip::To(i) => self.flip_to(i),
+            Flip::Next => (self.active + 1) % n,
+            Flip::Back => (self.active + n - 1) % n,
+            Flip::To(i) => i,
+            // The one shown with it: back and forth between the pair.
+            Flip::Other => self.other,
         }
     }
 }
@@ -6302,6 +6380,14 @@ pub struct Config {
     /// layer (`--audio-device-b`).  `None` = `--audio-device` /
     /// OPENDECK_AUDIO_DEVICE, else the host's default output.
     pub audio_device: Option<String>,
+    /// The stereo pair it plays out of on a multi-output interface (the
+    /// pair's first channel, 0-based; `--audio-channels-b 3-4` = 2).  None
+    /// = `--audio-channels` / OPENDECK_AUDIO_CHANNELS for layer A or a deck
+    /// on its own, outputs 1-2 for the other layers.
+    pub audio_channels: Option<u16>,
+    /// A multi-layer deck's view of the layer behind (`--flip-view`,
+    /// OPENDECK_FLIP_VIEW); None = the default, [`FlipView::Meter`].
+    pub flip_view: Option<FlipView>,
     /// Which layer of a multi-layer deck this is (0 = A, 1-3 = B-D); None
     /// for a deck on its own.  Layers after A serve no music folder of
     /// their own (A's media server serves every layer's tracks, one server
@@ -6376,6 +6462,8 @@ pub fn desktop_main() -> Result<()> {
     let mut more_layers: Vec<PathBuf> = Vec::new();
     let mut audio_b: Option<String> = None;
     let mut player_b: Option<u8> = None;
+    let mut audio_ch_b: Option<Option<u16>> = None;
+    let mut flip_view: Option<FlipView> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--player" => player = Some(args.next().and_then(|v| v.parse().ok()).context("--player needs a number 1-6 (5-6 only on an all-CDJ-3000 network)")?),
@@ -6394,6 +6482,11 @@ pub fn desktop_main() -> Result<()> {
                 args.next().context("--audio-device needs part of a device's name (--list-audio-devices shows them)")?),
             "--deck-b" => deck_b = Some(args.next().context("--deck-b needs the track for the second layer")?.into()),
             "--deck-c" | "--deck-d" => more_layers.push(args.next().with_context(|| format!("{a} needs the track for that layer"))?.into()),
+            "--audio-channels" => std::env::set_var("OPENDECK_AUDIO_CHANNELS",
+                args.next().filter(|v| audio_cpal::parse_pair(v).is_some() || v.trim() == "1-2").context("--audio-channels needs an output pair, e.g. 3-4")?),
+            "--audio-channels-b" => audio_ch_b = Some(args.next().and_then(|v| audio_cpal::parse_pair(&v).map(Some).or((v.trim() == "1-2").then_some(None)))
+                .context("--audio-channels-b needs an output pair, e.g. 3-4")?),
+            "--flip-view" => flip_view = Some(args.next().as_deref().and_then(FlipView::parse).context("--flip-view needs meter or waveforms")?),
             "--audio-device-b" => audio_b = Some(args.next().context("--audio-device-b needs part of a device's name (--list-audio-devices shows them)")?),
             "--player-b" => player_b = Some(args.next().and_then(|v| v.parse().ok()).filter(|n| (1..=6).contains(n)).context("--player-b needs a number 1-6")?),
             "--audio-period" => {
@@ -6431,7 +6524,7 @@ pub fn desktop_main() -> Result<()> {
         // and analysis starved A's audio thread for 25-38 ms at every start
         // otherwise.
         let mut configs = vec![Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root: browse_root.clone(),
-                                        autoplay: false, controllers, host: None, follow, audio_device: None, layer: Some(0) }];
+                                        autoplay: false, controllers, host: None, follow, audio_device: None, audio_channels: None, layer: Some(0), flip_view }];
         for (k, t) in layers.into_iter().enumerate() {
             let i = k + 1;
             // Each layer's Link number: B's as given, else the ones after
@@ -6441,11 +6534,12 @@ pub fn desktop_main() -> Result<()> {
             // The others start paused at their cue, so they don't start together.
             configs.push(Config { track: Some(t), player: p, default_player: i as u8 + 1, deck_channel: i as u8, link_send, browse_root: browse_root.clone(),
                                   autoplay: false, controllers: None, host: None, follow: None,
-                                  audio_device: if i == 1 { audio_b.clone() } else { None }, layer: Some(i as u8) });
+                                  audio_device: if i == 1 { audio_b.clone() } else { None }, audio_channels: if i == 1 { audio_ch_b.flatten() } else { None },
+                                  layer: Some(i as u8), flip_view });
         }
         return run_dual(configs, autoplay);
     }
-    run(Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root, autoplay, controllers, host: None, follow, audio_device: None, layer: None })
+    run(Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root, autoplay, controllers, host: None, follow, audio_device: None, audio_channels: None, layer: None, flip_view })
 }
 
 /// The Link player number to claim (0 = AUTO): the one given, else MENU's,
@@ -6618,7 +6712,8 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
         }
         (None, None) => match network_output(cfg.layer) {
             Some(o) => o?,
-            None => audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device))?,
+            None => audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device),
+                                       cfg.audio_channels.or_else(|| if cfg.layer.unwrap_or(0) == 0 { audio_cpal::wanted_pair() } else { None }))?,
         },
     };
     if track.is_none() { log::info!("no track given — booting to an empty deck (browse + LOAD to play)"); }
@@ -6779,6 +6874,8 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     }
     app.apply_dvs();
     app.follow = cfg.follow;
+    app.flip_view = FlipView::chosen(cfg.flip_view);
+    app.layer_letter = cfg.layer.map(|l| letter(l as usize));
     if let Some(p) = cfg.follow { log::info!("follow: mirroring Link player {p}"); }
     app.display = cfg.host.as_ref().and_then(|h| h.display.clone());
     if app.display.is_some() { app.faceplate = false; }   // the host shows the screen; its panel has the controls
@@ -7151,6 +7248,71 @@ mod dual_deck_tests {
         d.pad_input(gamepad::Button::Select, true);
         d.pad_input(gamepad::Button::L1, true);
         assert_eq!(d.flip_requested, Some(Flip::Back));
+    }
+
+    /// `--flip-view waveforms`: the layer behind goes in the renderer's
+    /// second slot as the other half of the screen, with its readouts, and
+    /// not in the meter slot too; `meter` (the default) keeps it in the
+    /// WAVEFORM strip and leaves the second slot alone.
+    #[test]
+    fn the_two_waveform_view_shows_the_layer_behind_beside_the_one_in_front() {
+        let mut dual = DualDeck::new(vec![deck_with_wave(8.0), deck_with_wave(8.0)]);
+        for (i, d) in dual.decks.iter_mut().enumerate() { d.flip_view = FlipView::Waveforms; d.layer_letter = Some(letter(i)); }
+        dual.decks[1].beat_grid = Some(BeatGrid::new_constant(0, 125.0));
+        dual.decks[1].send(ControlEvent::PlayPause);
+        dual.decks[1].run(1.0);
+        dual.feed_peer();
+        let a = &dual.decks[0];
+        assert!(a.split_wanted());
+        let d = a.peer_deck.as_ref().expect("the other half is the layer behind");
+        assert_eq!(d.badge, "B");
+        assert!(d.playing && d.playhead_s > 0.6 && d.playhead_s < 1.4, "B heard at {:.2}", d.playhead_s);
+        assert_eq!(d.bpm, Some(125.0));
+        assert_eq!(a.peer_key, Some(PeerKey::Local(dual.decks[1].path.clone(), dual.decks[1].waveform.len())));
+        assert!(a.local_peer.is_none(), "not in the meter slot as well");
+        // Its own half's readouts: A, paused at the start.
+        let own = a.as_peer('A');
+        assert_eq!(own.badge, "A");
+        assert!(!own.playing && own.playhead_s < 0.1);
+
+        // The beat-meter view: the strip, as before.
+        let mut dual = DualDeck::new(vec![deck_with_wave(8.0), deck_with_wave(8.0)]);
+        for (i, d) in dual.decks.iter_mut().enumerate() { d.layer_letter = Some(letter(i)); }
+        assert_eq!(dual.decks[0].flip_view, FlipView::Meter, "the default");
+        dual.feed_peer();
+        assert!(!dual.decks[0].split_wanted());
+        assert!(dual.decks[0].local_peer.is_some(), "in the WAVEFORM strip");
+        assert!(dual.decks[0].peer_deck.is_none() && dual.decks[0].peer_key.is_none(), "the second slot is not used");
+        // A deck on its own never splits, whatever the flag says.
+        let mut solo = deck(4.0);
+        solo.flip_view = FlipView::Waveforms;
+        assert!(!solo.split_wanted());
+    }
+
+    /// A tap on the other deck's half asks for it; a flip to "the other"
+    /// goes to the layer shown, so two taps go back and forth between the
+    /// pair whichever layers they are.
+    #[test]
+    fn a_tap_on_the_other_deck_flips_to_it() {
+        let mut d = deck(4.0);
+        d.apply(Event::Ui(UiEvent::FlipOther));
+        assert_eq!(d.flip_requested, Some(Flip::Other));
+        let mut dual = DualDeck::new(vec![deck(4.0), deck(4.0), deck(4.0), deck(4.0)]);
+        (dual.active, dual.other) = (2, 0);
+        assert_eq!(dual.target(Flip::Other), 0);
+        assert_eq!(dual.target(Flip::Next), 3);
+        assert_eq!(dual.target(Flip::Back), 1);
+        assert_eq!(dual.target(Flip::To(1)), 1);
+        (dual.active, dual.other) = (0, 2);
+        assert_eq!(dual.target(Flip::Other), 2, "and back");
+    }
+
+    #[test]
+    fn the_flip_view_flag() {
+        for v in ["waveforms", "Waveforms", "split", "equal"] { assert_eq!(FlipView::parse(v), Some(FlipView::Waveforms), "{v}"); }
+        for v in ["meter", "beat-meter", "strip"] { assert_eq!(FlipView::parse(v), Some(FlipView::Meter), "{v}"); }
+        assert_eq!(FlipView::parse("sideways"), None);
+        assert_eq!(FlipView::chosen(Some(FlipView::Waveforms)), FlipView::Waveforms, "the flag wins");
     }
 
     /// A flip to a layer that isn't there (F4 with two) does nothing.
@@ -7921,7 +8083,7 @@ pub extern "C" fn freedj_ios_main() {
         Some(t) => log::info!("track: {}", t.display()),
         None => log::info!("no audio in Documents — booting to an empty deck; add tracks via the Files app"),
     }
-    if let Err(e) = run(Config { track, player, default_player, deck_channel: 0, link_send: true, browse_root: Some(docs), autoplay: false, controllers: None, host: None, follow: None, audio_device: None, layer: None }) {
+    if let Err(e) = run(Config { track, player, default_player, deck_channel: 0, link_send: true, browse_root: Some(docs), autoplay: false, controllers: None, host: None, follow: None, audio_device: None, audio_channels: None, layer: None, flip_view: None }) {
         log::error!("freedj_ios_main: {e:#}");
     }
 }

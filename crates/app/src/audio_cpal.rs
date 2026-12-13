@@ -42,6 +42,10 @@ use std::time::Duration;
 pub struct CpalOut {
     device: cpal::Device,
     config: cpal::SupportedStreamConfig,
+    /// The deck on one stereo pair of a multi-output interface: the first
+    /// channel of the pair (0-based; outputs 3-4 = 2).  None = the device's
+    /// own layout from its first channel, as always.
+    pair:   Option<u16>,
 }
 
 /// The output device to play to.  A deck that boots without its sound
@@ -52,8 +56,8 @@ pub struct CpalOut {
 /// `want` is part of a device's name, `None` the host's default; the caller
 /// passes [`wanted_device`] (`--audio-device`) unless it names its own (a
 /// dual deck's second layer, `--audio-device-b`).
-pub fn output(want: Option<String>) -> Result<Box<dyn AudioOut>> {
-    match open_device(want.as_deref()) {
+pub fn output(want: Option<String>, pair: Option<u16>) -> Result<Box<dyn AudioOut>> {
+    match open_device(want.as_deref()).and_then(|(d, c)| with_pair(&d, c, pair).map(|c| (d, c))) {
         Ok((device, config)) => {
             log::info!(
                 "audio output: {} — {} Hz, {} ch{}",
@@ -62,7 +66,8 @@ pub fn output(want: Option<String>) -> Result<Box<dyn AudioOut>> {
                 config.channels(),
                 match wanted_period() { Some(n) => format!(", asking for {n}-frame periods"), None => String::new() },
             );
-            Ok(Box::new(CpalOut { device, config }))
+            if let Some(f) = pair { log::info!("audio output: this deck on outputs {}-{}", f + 1, f + 2); }
+            Ok(Box::new(CpalOut { device, config, pair }))
         }
         // A named device is waited for exactly as the default one is: on an
         // appliance the USB interface may come up after the deck does.
@@ -79,6 +84,56 @@ pub fn output(want: Option<String>) -> Result<Box<dyn AudioOut>> {
 /// `OPENDECK_AUDIO_DEVICE`, if it names anything.
 pub(crate) fn wanted_device() -> Option<String> {
     std::env::var("OPENDECK_AUDIO_DEVICE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// `OPENDECK_AUDIO_CHANNELS` (`--audio-channels`): the stereo pair the
+/// deck plays out of, as [`parse_pair`] reads it.
+pub(crate) fn wanted_pair() -> Option<u16> {
+    std::env::var("OPENDECK_AUDIO_CHANNELS").ok().and_then(|v| parse_pair(&v))
+}
+
+/// "3-4" (or "3"): outputs 3 and 4 of the interface, as its own labels
+/// count them, from 1.  The pair's first channel, 0-based; None for
+/// anything else, "1-2" included (that is where a deck plays anyway).
+pub(crate) fn parse_pair(v: &str) -> Option<u16> {
+    let v = v.trim();
+    let (a, b) = v.split_once('-').map_or((v, None), |(a, b)| (a, Some(b)));
+    let first: u16 = a.trim().parse().ok().filter(|&n: &u16| n >= 1)?;
+    if let Some(b) = b { if b.trim().parse::<u16>().ok()? != first + 1 { return None; } }
+    (first > 1).then_some(first - 1)
+}
+
+/// The device's config with room for the pair: its own when it has the
+/// outputs, else the same rate and format with as many channels as the
+/// pair needs.  An interface without them is an error, never a quiet
+/// fall back to outputs 1-2 (that is the other deck's pair).
+fn with_pair(device: &cpal::Device, c: cpal::SupportedStreamConfig, pair: Option<u16>) -> Result<cpal::SupportedStreamConfig> {
+    let Some(first) = pair else { return Ok(c) };
+    let need = first + 2;
+    if c.channels() >= need { return Ok(c); }
+    let rate = c.sample_rate();
+    let mut best: Option<cpal::SupportedStreamConfigRange> = None;
+    let mut most = c.channels();
+    for r in device.supported_output_configs().context("cannot read the device's configs")? {
+        most = most.max(r.channels());
+        if r.channels() >= need && r.sample_format() == c.sample_format() && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
+            && best.as_ref().is_none_or(|b| r.channels() < b.channels()) {
+            best = Some(r);
+        }
+    }
+    best.map(|r| r.with_sample_rate(rate))
+        .with_context(|| format!("outputs {}-{} asked for, but the device has {most}", first + 1, first + 2))
+}
+
+/// Stereo `src` (L R L R ...) onto `out`'s channels `first` and `first + 1`,
+/// every other channel silent.  `out` is `device_ch` channels a frame.
+pub(crate) fn scatter_pair(src: &[f32], out: &mut [f32], device_ch: usize, first: usize) {
+    out.fill(0.0);
+    if device_ch < first + 2 { return; }
+    for (frame, lr) in out.chunks_exact_mut(device_ch).zip(src.chunks_exact(2)) {
+        frame[first] = lr[0];
+        frame[first + 1] = lr[1];
+    }
 }
 
 /// `OPENDECK_AUDIO_PERIOD` in frames, if it is a usable number.
@@ -137,28 +192,32 @@ pub fn print_devices() -> Result<()> {
 
 impl AudioOut for CpalOut {
     fn format(&self) -> Format {
-        Format { sample_rate: self.config.sample_rate().0, channels: self.config.channels() as usize }
+        // On a pair the deck renders stereo; the callback places it.
+        let channels = if self.pair.is_some() { 2 } else { self.config.channels() as usize };
+        Format { sample_rate: self.config.sample_rate().0, channels }
     }
 
     fn start(self: Box<Self>, src: RenderSource) -> Result<Running> {
-        start_device(self.device, stream_config(src.format()), src)
+        let mut config = stream_config(src.format());
+        if self.pair.is_some() { config.channels = self.config.channels(); }
+        start_device(self.device, config, src, self.pair)
     }
 }
 
 /// The stream lives on its own thread, which keeps it alive (`keep_alive`):
 /// rebuilt when it errors, stalls, or the system asks (iOS route changes).
 /// The stream is made and dropped on that thread, so a `!Send` one is fine.
-fn start_device(device: cpal::Device, config: cpal::StreamConfig, src: RenderSource) -> Result<Running> {
+fn start_device(device: cpal::Device, config: cpal::StreamConfig, src: RenderSource, pair: Option<u16>) -> Result<Running> {
     let health = Arc::new(Health::default());
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     let stop = Arc::new(AtomicBool::new(false));
     let sd = Arc::clone(&stop);
     std::thread::Builder::new().name("audio-dev".into()).spawn(move || {
-        let stream = match build_stream(&device, &config, &src, &health) {
+        let stream = match build_stream(&device, &config, &src, &health, pair) {
             Ok(st) => { let _ = tx.send(Ok(())); st }
             Err(e) => { let _ = tx.send(Err(e)); return; }
         };
-        keep_alive(|| build_stream(&device, &config, &src, &health), stream, &health,
+        keep_alive(|| build_stream(&device, &config, &src, &health, pair), stream, &health,
                    crate::os::audio_restarts, &sd, Pace::DEVICE);
     }).context("failed to spawn audio-dev thread")?;
     rx.recv().context("audio-dev thread died")??;
@@ -202,11 +261,11 @@ impl AudioOut for Waiting {
                 if sd.load(Ordering::Relaxed) { return; }
                 if n % 200 == 0 && n > 0 {
                     if let Some((dev, st)) = open_device(want.as_deref()).ok()
-                        .and_then(|(d, _)| build_stream(&d, &config, &src, &health).ok().map(|st| (d, st))) {
+                        .and_then(|(d, _)| build_stream(&d, &config, &src, &health, None).ok().map(|st| (d, st))) {
                         log::info!("audio output appeared ({}): playing to it",
                                    dev.name().unwrap_or_else(|_| "?".into()));
                         drop(fill);
-                        keep_alive(|| build_stream(&dev, &config, &src, &health), st, &health,
+                        keep_alive(|| build_stream(&dev, &config, &src, &health, None), st, &health,
                                    crate::os::audio_restarts, &sd, Pace::DEVICE);
                         return;
                     }
@@ -377,7 +436,7 @@ pub(crate) fn keep_alive<S>(mut build: impl FnMut() -> Result<S>, stream: S, hea
     done
 }
 
-fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &RenderSource, health: &Arc<Health>) -> Result<cpal::Stream> {
+fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &RenderSource, health: &Arc<Health>, pair: Option<u16>) -> Result<cpal::Stream> {
     // A fixed period the device cannot take fails the stream outright, and on
     // Linux the supervisor would then rebuild it for ever.  Bring it inside
     // the device's range, or give up on it and take the device's own.
@@ -406,6 +465,9 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
     let mut fill = src.render();
     let mut rt_asked = false;
     let (channels, rate) = ((config.channels as usize).max(1), config.sample_rate.0);
+    // On a pair: the deck's stereo, rendered here, then placed.  Sized for
+    // any period a device hands out; it grows (once) only past that.
+    let mut stereo = vec![0f32; if pair.is_some() { 16_384 } else { 0 }];
     let stream = device
         .build_output_stream::<f32, _, _>(
             &config,
@@ -419,7 +481,15 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
                 let ts = info.timestamp();
                 let to_play = ts.playback.duration_since(&ts.callback).map_or(0.0, |d| d.as_secs_f64());
                 fill.report_latency(to_play, out.len() / channels, rate);
-                fill.fill(out);
+                match pair {
+                    None => fill.fill(out),
+                    Some(first) => {
+                        let n = out.len() / channels * 2;
+                        if stereo.len() < n { stereo.resize(n, 0.0); }
+                        fill.fill(&mut stereo[..n]);
+                        scatter_pair(&stereo[..n], out, channels, first as usize);
+                    }
+                }
             },
             move |err| {
                 // Once per failure: cpal repeats the error on every poll of a
@@ -460,6 +530,31 @@ mod no_device_tests {
         // (44 100 samples); allow the ring's slack either way.
         let d = p2 - p1;
         assert!(d > 10_000 && d < 60_000, "advanced {d} in 0.5 s");
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    /// Two decks out of one four-output interface: B on 3-4 reads "3-4"
+    /// (or "3"), plays nothing on 1-2, and "1-2" means the usual place.
+    #[test]
+    fn a_deck_on_outputs_3_4_leaves_1_2_to_the_other() {
+        assert_eq!(parse_pair("3-4"), Some(2));
+        assert_eq!(parse_pair(" 3 "), Some(2));
+        assert_eq!(parse_pair("5-6"), Some(4));
+        assert_eq!(parse_pair("1-2"), None, "where it plays anyway");
+        assert_eq!(parse_pair("3-5"), None, "not a pair");
+        assert_eq!(parse_pair("0"), None);
+        assert_eq!(parse_pair("x"), None);
+        let src = [0.1, 0.2, 0.3, 0.4];          // two stereo frames
+        let mut out = [9.0f32; 8];               // a 4-channel device
+        scatter_pair(&src, &mut out, 4, 2);
+        assert_eq!(out, [0.0, 0.0, 0.1, 0.2, 0.0, 0.0, 0.3, 0.4]);
+        let mut short = [9.0f32; 4];             // a stereo device: no 3-4
+        scatter_pair(&src, &mut short, 2, 2);
+        assert_eq!(short, [0.0; 4], "silent, never on the other deck's pair");
     }
 }
 
