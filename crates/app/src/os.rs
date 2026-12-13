@@ -17,6 +17,12 @@ pub fn memory_warnings() -> i32 { imp::memory_warnings() }
 /// measurement mode, Playback when off). Nothing elsewhere.
 pub fn audio_session_input(on: bool) { imp::audio_session_input(on) }
 
+/// How many times the system has asked for the audio output to be rebuilt
+/// (iOS: media services reset, a route change to or from a device, an
+/// interruption ended, back in the foreground); 0 elsewhere.  The output's
+/// supervisor rebuilds when it moves (#78).
+pub fn audio_restarts() -> u64 { imp::audio_restarts() }
+
 /// A phone rather than a tablet (iOS); false elsewhere.
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn is_phone() -> bool { imp::is_phone() }
@@ -71,6 +77,16 @@ mod imp {
         fn freedj_is_phone() -> bool;
         fn freedj_memory_warnings() -> i32;
         fn freedj_audio_session_input(on: bool);
+        fn freedj_audio_restarts() -> u64;
+    }
+
+    /// main.m's audio-session errors and events, into the deck's log
+    /// (`opendeck-log.txt`, which users can send) instead of only NSLog.
+    #[no_mangle]
+    pub extern "C" fn opendeck_log_warn(msg: *const std::ffi::c_char) {
+        if msg.is_null() { return; }
+        let s = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+        log::warn!("ios: {s}");
     }
 
     pub fn window_created(window: &winit::window::Window) {
@@ -85,6 +101,7 @@ mod imp {
     pub fn set_idle_timer_disabled(disabled: bool) { unsafe { freedj_set_idle_timer_disabled(disabled) } }
     pub fn memory_warnings() -> i32 { unsafe { freedj_memory_warnings() } }
     pub fn audio_session_input(on: bool) { unsafe { freedj_audio_session_input(on) } }
+    pub fn audio_restarts() -> u64 { unsafe { freedj_audio_restarts() } }
     pub fn is_phone() -> bool { unsafe { freedj_is_phone() } }
     pub fn device_files() -> Option<PathBuf> { Some(crate::taglist::documents_dir()) }
     pub fn perf_log() -> Option<PathBuf> { Some(crate::taglist::documents_dir().join("opendeck-perf.log")) }
@@ -143,6 +160,7 @@ mod imp {
     pub fn set_idle_timer_disabled(_disabled: bool) {}
     pub fn memory_warnings() -> i32 { 0 }
     pub fn audio_session_input(_on: bool) {}
+    pub fn audio_restarts() -> u64 { 0 }
     pub fn is_phone() -> bool { false }
     pub fn log_file() -> Option<Box<dyn std::io::Write + Send>> { None }
     pub fn perf_log() -> Option<PathBuf> { None }

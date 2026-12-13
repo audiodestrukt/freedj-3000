@@ -466,6 +466,19 @@ void freedj_device_model(char *buf, size_t len) {
 // microphone (NSMicrophoneUsageDescription); DVS off goes back to Playback.
 static bool freedj_input_on = false;
 
+// Into the deck's log (opendeck-log.txt, which users can send us) as well as
+// NSLog, which only Xcode sees (#78).  Defined in Rust (src/os.rs).
+extern void opendeck_log_warn(const char *msg);
+static void freedj_warn(NSString *msg) {
+    NSLog(@"%@", msg);
+    opendeck_log_warn(msg.UTF8String);
+}
+
+// Bumped whenever the output should be rebuilt; the Rust supervisor polls it
+// (audio_cpal.rs `keep_alive`) and rebuilds the RemoteIO stream when it moves.
+static _Atomic uint64_t freedj_audio_restart_count = 0;
+uint64_t freedj_audio_restarts(void) { return freedj_audio_restart_count; }
+
 static void freedj_audio_session_activate(void) {
     NSError *e = nil;
     AVAudioSession *s = [AVAudioSession sharedInstance];
@@ -473,9 +486,16 @@ static void freedj_audio_session_activate(void) {
         ? [s setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement
                  options:AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetoothA2DP error:&e]
         : [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:&e];
-    if (!ok) NSLog(@"audio session category: %@", e);
+    if (!ok) freedj_warn([NSString stringWithFormat:@"audio session category: %@", e]);
     e = nil;
-    if (![s setActive:YES error:&e]) NSLog(@"audio session activate: %@", e);
+    if (![s setActive:YES error:&e]) freedj_warn([NSString stringWithFormat:@"audio session activate: %@", e]);
+}
+
+// Re-activate the session and have the output rebuilt.
+static void freedj_audio_restart(NSString *why) {
+    freedj_warn([NSString stringWithFormat:@"audio: %@: rebuilding the output", why]);
+    freedj_audio_session_activate();
+    freedj_audio_restart_count++;
 }
 
 void freedj_audio_session_input(bool on) {
@@ -486,11 +506,35 @@ void freedj_audio_session_input(bool on) {
 
 static void freedj_audio_session_setup(void) {
     freedj_audio_session_activate();
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    // A call or Siri ended: the session was deactivated under us.
+    [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil
                 usingBlock:^(NSNotification *n) {
         NSNumber *type = n.userInfo[AVAudioSessionInterruptionTypeKey];
-        if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) freedj_audio_session_activate();
+        if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) freedj_audio_restart(@"interruption ended");
+        else freedj_warn(@"audio: interrupted");
+    }];
+    // The media server crashed: every audio object is dead and must be made again.
+    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) { (void)n; freedj_audio_restart(@"media services reset"); }];
+    // Headphones in or out, AirPlay or Bluetooth on or off: the hardware
+    // (and its sample rate) under RemoteIO changed.  Category changes are
+    // our own (DVS) and need no rebuild.
+    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        NSUInteger r = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        AVAudioSessionRouteDescription *now = [AVAudioSession sharedInstance].currentRoute;
+        NSString *out = now.outputs.firstObject.portName ?: @"none";
+        if (r == AVAudioSessionRouteChangeReasonNewDeviceAvailable || r == AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+            || r == AVAudioSessionRouteChangeReasonOverride || r == AVAudioSessionRouteChangeReasonRouteConfigurationChange)
+            freedj_audio_restart([NSString stringWithFormat:@"route change %lu (now %@)", (unsigned long)r, out]);
+        else freedj_warn([NSString stringWithFormat:@"audio: route change %lu (now %@)", (unsigned long)r, out]);
+    }];
+    // Back from the background: the session may have been taken by another app.
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (![AVAudioSession sharedInstance].isOtherAudioPlaying) freedj_audio_session_activate();
     }];
 }
 
