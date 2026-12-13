@@ -161,6 +161,19 @@ fn lens(s: &SongStructure, h: &mut std::collections::BTreeMap<u16, u32>) {
     for w in s.phrases.windows(2) { *h.entry((w[1].beat - w[0].beat) / 4).or_insert(0) += 1; }
 }
 
+/// Each beat's mean bass column (the waveform's 20–200 Hz band), as the
+/// beat analyser measures it for the downbeat.
+fn bass_per_beat(beats: &[(u8, f32, u32)], w: &WaveformCache) -> Vec<f64> {
+    let (sr, hop) = (w.sample_rate as f64, w.hop_size as f64);
+    let half = opendeck_analysis::waveform::FFT_SIZE as f64 / 2.0;
+    let col = |t: u32| (((t as f64 / 1000.0 * sr - half).max(0.0) / hop) as usize).min(w.columns.len().saturating_sub(1));
+    beats.windows(2).map(|p| {
+        let (a, b) = (col(p[0].2), col(p[1].2));
+        let b = b.max(a + 1).min(w.columns.len()); let a = a.min(b - 1);
+        w.columns[a..b].iter().map(|c| c[0] as f64).sum::<f64>() / (b - a) as f64
+    }).collect()
+}
+
 fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let ip = a.next().expect("usage: phrase_vs_rekordbox_link <ip|-> <track-id>...|all");
@@ -170,7 +183,7 @@ fn main() -> anyhow::Result<()> {
     let ids: Vec<u32> = rest.iter().filter(|s| *s != "all").map(|s| s.parse()).collect::<Result<_, _>>()?;
     if ip != "-" { fetch(ip.parse()?, &ids, &dir)?; }
     let verbose = std::env::var("PHRASE_VERBOSE").is_ok() || (!ids.is_empty() && ids.len() <= 3);
-    let (mut guessed, mut known) = (Tally::default(), Tally::default());
+    let (mut guessed, mut known, mut bass) = (Tally::default(), Tally::default(), Tally::default());
     let mut files: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "case")).collect();
     files.sort();
     for f in files {
@@ -182,6 +195,11 @@ fn main() -> anyhow::Result<()> {
         let k = detect_with(&c.beats, &c.wave, c.frames, c.wave.sample_rate, true);
         guessed.add(&rb, &g);
         known.add(&rb, &k);
+        // OpenDeck's own beat 1 (where the bass comes in) on rekordbox's beats.
+        let phase = opendeck_analysis::beat::downbeat_phase(&bass_per_beat(&c.beats, &c.wave));
+        let ours_bars: Vec<(u8, f32, u32)> = c.beats.iter().enumerate()
+            .map(|(i, b)| (((i + 4 - phase) % 4) as u8 + 1, b.1, b.2)).collect();
+        bass.add(&rb, &detect_with(&ours_bars, &c.wave, c.frames, c.wave.sample_rate, true));
         if verbose {
             let fmt = |s: &SongStructure| s.phrases.iter().map(|p| format!("{}:{}", p.beat, p.label(s.mood))).collect::<Vec<_>>().join(" ");
             println!("{} {}\n  rekordbox {:?}: {}\n  ours      {:?}: {}", c.id, c.name, rb.mood, fmt(&rb), k.mood, fmt(&k));
@@ -189,6 +207,7 @@ fn main() -> anyhow::Result<()> {
     }
     guessed.print("bar phase guessed     ");
     known.print("rekordbox downbeats   ");
+    bass.print("our downbeats (bass)  ");
 
     // Calibration: cases in memory, mood features, phrase lengths, a sweep.
     let mut cases = Vec::new();

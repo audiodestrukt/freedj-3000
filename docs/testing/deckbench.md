@@ -88,6 +88,54 @@ must never reach real decks.
 Not covered yet: the pitch fader (the script has only the ± buttons), and
 the XDJ in the mix (Dan's rig).
 
+## SYNC over minutes: `drift.py`
+
+```sh
+make link-drift-suite                            # build, then every configuration
+tools/deckbench/drift.py --only r36 --secs 120   # one, for longer
+```
+
+`suite.py`'s `sync` looks once, 7 s after SYNC, and only at the beats
+OpenDeck sends. A deck can send every beat on time and still be heard
+late, so this one listens too. A Deckbench CDJ is tempo master at 126 BPM;
+OpenDeck, SYNC on, plays a generated 120 BPM click track (the stretcher at
++5 %) into a null sink, recorded with `parec`. For `--secs` after SYNC
+settles it measures against the master's beat timeline:
+
+- **link**: the phase of OpenDeck's beats as the bench sees them;
+- **audio**: when each click is actually played (less the recorder's own
+  latency, measured first by playing a click straight into the sink).
+
+Each gets a mean offset, a worst moment and a slope (ms of drift per
+minute). It passes under 2 ms/min of drift, 0.05 beat of link error,
+±10 ms of audio wobble and 40 ms of audio offset.
+
+| Configuration | As |
+|---|---|
+| `desktop` | default stretcher (R3), 44.1 kHz |
+| `r36` | the R36 launcher: WSOLA, device at 48 kHz, 48 kHz track |
+| `r36-44k` | WSOLA at 48 kHz playing a 44.1 kHz file (resampled on load) |
+| `r36-1cpu` | `r36` on one core (`taskset`), a busy handheld |
+| `bungee` | the Bungee stretcher at 48 kHz |
+| `skew` | desktop, the master playing 126.006 and sending 126.01 (32 ppm) |
+
+What it found first (0.3.44): every configuration sent its beats within
+0.01 beat of the master's and was **heard 75–79 ms late**. That was
+PipeWire's buffering, which the heard position never counted. The output
+now reports its latency from cpal's callback timestamps
+(`AudioStats::out_latency_frames`), and `OPENDECK_OUTPUT_LATENCY_MS` adds
+what a device hides (Bluetooth, an outboard converter). Through PipeWire's
+ALSA plugin cpal sees only 13 ms of it, so the desktop still measures
+~75 ms late: open.
+
+Then the R36 settings drifted −6 ms/min by ear with Link exact: WSOLA
+spliced each chunk 0–15 ms after the nominal position and the choice
+crept and wrapped (a ±5 ms sawtooth). The search is now centred and
+prefers the centre: 0.7 ms/min, ±0.5 ms. And `skew` (the master's clock
+32 ppm off what it sends, as two real devices are) showed SYNC's 0.01 beat
+dead band riding to its edge and snapping back; SYNC is now a PI loop
+whose standing trim learns the clock difference.
+
 ## By hand
 
 ```sh

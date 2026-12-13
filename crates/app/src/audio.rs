@@ -223,6 +223,33 @@ pub struct AudioStats {
     /// The largest buffer the output has asked for, in samples: what the
     /// ring must hold ahead of it ([`fill_target`]).  0 until the first.
     pub max_request:      std::sync::atomic::AtomicUsize,
+    /// How far behind the callback the listener is, in output frames: what
+    /// the sound card and any sound server still hold after the ring (the
+    /// device's own buffering, PipeWire's quantum, CoreAudio's and AAudio's
+    /// latency).  The output reports it ([`Render::report_latency`]); the
+    /// processor counts it in `in_flight`, so the heard position, SYNC's
+    /// phase and the beats sent on Link all follow what is heard.  0 when
+    /// the output cannot tell.
+    pub out_latency_frames: AtomicU64,
+}
+
+/// A fixed extra output latency in ms (`OPENDECK_OUTPUT_LATENCY_MS`), on
+/// top of what the device reports: for an output that hides some of it
+/// (Bluetooth, an outboard converter).  Negative takes some off.  Read once.
+pub(crate) fn extra_output_latency_ms() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OPENDECK_OUTPUT_LATENCY_MS").ok().and_then(|v| v.trim().parse().ok())
+        .filter(|v: &f64| v.is_finite() && v.abs() <= 1000.0).unwrap_or(0.0))
+}
+
+/// The device latency, in output frames, from one callback's timestamps:
+/// the first frame of this buffer is heard `to_play_s` after the callback;
+/// the ring's next frame follows the buffer, and between callbacks the
+/// listener moves on by up to one buffer, so on average the ring's front
+/// is heard `to_play_s` plus half a buffer later than the ring alone says.
+pub(crate) fn device_latency_frames(to_play_s: f64, buffer_frames: usize, rate: u32) -> u64 {
+    let to_play = if to_play_s.is_finite() { to_play_s.clamp(0.0, 1.0) } else { 0.0 };
+    (to_play * rate as f64 + buffer_frames as f64 / 2.0).round() as u64
 }
 
 // ── Public handle ─────────────────────────────────────────────────────────────
@@ -843,6 +870,13 @@ impl Render {
         }
     }
 
+    /// The output says how long after this callback its first frame is
+    /// heard, for a buffer of `buffer_frames`; see
+    /// [`AudioStats::out_latency_frames`].  Real-time safe.
+    pub fn report_latency(&self, to_play_s: f64, buffer_frames: usize, rate: u32) {
+        self.stats.out_latency_frames.store(device_latency_frames(to_play_s, buffer_frames, rate), Ordering::Relaxed);
+    }
+
     /// One buffer of output (interleaved, at the output's format), from the
     /// real-time thread.  Silence where the deck has nothing ready.
     pub fn fill(&mut self, out: &mut [f32]) {
@@ -1070,6 +1104,19 @@ impl Render {
 /// whoever reports the playhead from outside the deck (Link, DVS).
 pub(crate) fn heard_sample(pos: u64, in_flight: u64, reverse: bool) -> u64 {
     if reverse { pos.saturating_add(in_flight) } else { pos.saturating_sub(in_flight) }
+}
+
+/// `heard_sample` with a loop `[ls, le)` running (samples): a cursor inside
+/// it has already wrapped while the loop's tail is still queued, so walk
+/// back (forward, in reverse) round the loop, not out of it (#83).
+pub(crate) fn heard_sample_in(pos: u64, in_flight: u64, reverse: bool, lp: Option<(u64, u64)>) -> u64 {
+    let h = if reverse { pos as i128 + in_flight as i128 } else { pos as i128 - in_flight as i128 };
+    match lp {
+        Some((ls, le)) if le > ls && pos >= ls && pos <= le && (h < ls as i128 || h >= le as i128) => {
+            (ls as i128 + (h - ls as i128).rem_euclid((le - ls) as i128)) as u64
+        }
+        _ => heard_sample(pos, in_flight, reverse),
+    }
 }
 
 /// Where a relative jump lands: the source sample heard at the first of the
@@ -1671,6 +1718,8 @@ pub(crate) struct Processor {
     /// `position` less (more) `in_flight` stays what is heard.
     turn_view:  Option<(u64, bool, u64)>,
     xf_buf:     Vec<f32>,
+    /// The output latency last logged (frames), to log a change once.
+    logged_latency: u64,
 }
 
 /// A seek or jump whose flush is still under way; see `Processor::pending`.
@@ -1732,6 +1781,7 @@ impl Processor {
         }
 
         Processor {
+            logged_latency: 0,
             samples, position, playing, speed, key_lock, key_shift, lp, drain_flag, in_flight, seek_request, jump,
             stems, complete, dvs, sample_rate, file_ch, device_ch, producer, ring_len, stats,
             cap_fill: ring_len == RING_BUFFER_SAMPLES,
@@ -2191,9 +2241,19 @@ impl Processor {
         // can subtract it directly.
         // What the ring holds now, whatever its length (OPENDECK_RING_MS): the
         // default length here underflowed once the ring was longer.
+        // And what the device still holds after the ring (its own buffering,
+        // the sound server's): ~75 ms through PipeWire here, never counted
+        // before 0.3.45, so a synced deck sent its beats on the master's and
+        // was heard that much late (tools/deckbench/drift.py).
         let ring_out_frames = self.queued() / device_ch;
+        let reported = self.stats.out_latency_frames.load(Ordering::Relaxed);
+        if reported.abs_diff(self.logged_latency) > self.sample_rate as u64 / 200 {
+            self.logged_latency = reported;
+            log::info!("audio: the output reports {:.1} ms after the ring", reported as f64 * 1000.0 / self.sample_rate as f64);
+        }
+        let device_frames = reported as f64 + extra_output_latency_ms() * self.sample_rate as f64 / 1000.0;
         let src_frames_ahead =
-            (ring_out_frames as f32 * spd) as u64 + self.held.round() as u64;
+            ((ring_out_frames as f64 + device_frames.max(0.0)) * spd as f64) as u64 + self.held.round() as u64;
         self.in_flight.store(src_frames_ahead * file_ch as u64, Ordering::Relaxed);
         // A quantized turn is heard once what was read since it is all that
         // is queued: from then on the real cursor, and the new way.
@@ -2472,6 +2532,50 @@ mod output_gain_tests {
 }
 
 #[cfg(test)]
+mod output_latency_tests {
+    use super::*;
+
+    /// The ring's front is heard the callback's lead later, plus half a
+    /// buffer on average; nonsense timestamps count as nothing.
+    #[test]
+    fn the_device_latency_is_the_lead_plus_half_a_buffer() {
+        assert_eq!(device_latency_frames(0.050, 1024, 48_000), 2_400 + 512);
+        assert_eq!(device_latency_frames(0.0, 256, 44_100), 128);
+        assert_eq!(device_latency_frames(f64::NAN, 0, 48_000), 0);
+        assert_eq!(device_latency_frames(-1.0, 0, 48_000), 0, "a clock that runs backwards");
+        assert_eq!(device_latency_frames(30.0, 0, 48_000), 48_000, "capped at a second");
+    }
+
+    /// The bug behind "synced but late": a device that holds 100 ms after
+    /// the ring (PipeWire held ~75 ms here) was never counted, so the heard
+    /// position, SYNC's phase and the beats sent on Link all ran 100 ms
+    /// ahead of the sound.  Once the output reports it, `in_flight` (what is
+    /// not yet heard) grows by it, at the track's rate.
+    #[test]
+    fn a_reported_device_latency_is_not_yet_heard() {
+        let sr = 48_000;
+        let h = AudioHandle::open_test(vec![0.1f32; sr as usize * 2 * 6], sr).unwrap();
+        h.set_playing(true);
+        let mean = |h: &AudioHandle| {
+            let mut s = 0.0;
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(7));
+                s += h.in_flight.load(Ordering::Relaxed) as f64 / 2.0;     // frames
+            }
+            s / 30.0
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let before = mean(&h);
+        // What the cpal callback does each buffer: heard 95 ms on, 10 ms buffers.
+        h.stats.out_latency_frames.store(device_latency_frames(0.095, 480, sr), Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        let after = mean(&h);
+        let grew_ms = (after - before) / sr as f64 * 1000.0;
+        assert!((grew_ms - 100.0).abs() < 15.0, "in_flight grew {grew_ms:.1} ms, want 100");
+    }
+}
+
+#[cfg(test)]
 mod back_pressure_tests {
     use super::*;
 
@@ -2730,6 +2834,13 @@ mod reverse_tests {
         assert_eq!(heard_sample(10_000, 1_500, false), 8_500);
         assert_eq!(heard_sample(10_000, 1_500, true), 11_500);
         assert_eq!(heard_sample(1_000, 1_500, false), 0, "not before the track");
+        // #83: inside a loop [10_000, 20_000) the walk back goes round it.
+        let lp = Some((10_000, 20_000));
+        assert_eq!(heard_sample_in(10_500, 1_500, false, lp), 19_000, "the loop's tail, not before IN");
+        assert_eq!(heard_sample_in(12_000, 1_500, false, lp), 10_500, "no wrap in flight: as before");
+        assert_eq!(heard_sample_in(19_000, 1_500, true, lp), 10_500, "reverse: round from OUT to IN");
+        assert_eq!(heard_sample_in(5_000, 1_500, false, lp), 3_500, "a cursor outside the loop is not wrapped");
+        assert_eq!(heard_sample_in(10_500, 1_500, false, None), 9_000, "no loop: plain");
     }
 
     /// A quantized turn goes to the grid point nearest what is heard.

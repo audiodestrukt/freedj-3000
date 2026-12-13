@@ -26,10 +26,11 @@ Dan's open list, newest first.  Topic lists: [TODO-cdj-3000.md](TODO-cdj-3000.md
   2026-11-16) did not have it, so reports from 0.3.10 users fit.  If a
   report comes from 0.3.28 or later, ask for the version and
   `opendeck-log.txt`, and look at the hardening below.
-- Hardening, lower priority: iOS has no recovery when the output stream
-  dies (Linux rebuilds it, `audio::supervise`; iOS builds it once), session
-  activation errors only go to `NSLog` (not `opendeck-log.txt`), and
-  media-services reset / route changes / becoming active are not handled.
+- ~~Hardening~~ done (#78): every platform's output is kept alive by
+  `audio_cpal::keep_alive` (rebuilt on an error, on callbacks stopping, and
+  on iOS route changes / media-services reset / interruption end); session
+  errors and route changes go to `opendeck-log.txt`.  Unit-tested with a
+  fake stream; not yet tried on a device (headphones out, AirPlay on).
 - **CDJ-3000 skin on iPhone.**  The phone keeps the XDJ pages (the skin
   is not offered on a phone: `settings.phone`).  Needs a phone layout for
   the CDJ-3000 screen (the two-page SCREEN / CONTROLS model, 932 x 430

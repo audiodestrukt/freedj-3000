@@ -13,17 +13,43 @@ one more player:
 
 It ships as **OpenDeck DJ** for iPad and iPhone on the
 [App Store](https://apps.apple.com/app/id6807472453), and as prebuilt
-releases for Linux (x86_64 and aarch64, including the Raspberry Pi), Windows,
-macOS and Android. Rendering is on the GPU (wgpu: Vulkan, Metal, or GL), with
-an SDL backend for boards as small as a Pi Zero W. Frames are paced from the
-display, and the audio engine runs on its own real-time thread.
+releases for Windows, macOS, Linux and Android, and as a VST3 / CLAP plugin.
+Rendering is on the GPU (wgpu: Vulkan, Metal, or GL). Frames are paced from
+the display, and the audio engine runs on its own real-time thread.
 
 How it got here:
 
 - [I cloned an XDJ-1000 and it runs on a Raspberry Pi](https://audiodestrukt.com/blog/posts/cloning-an-xdj-1000.html)
 - [My XDJ clone grew a CDJ-3000 screen](https://audiodestrukt.com/blog/posts/freedj-cdj-3000-skin.html)
 
-> **"The CDJ-3000 costs $2,400. A Raspberry Pi 5 costs $80."**
+---
+
+## How it compares to stock CDJ/XDJ hardware
+
+Pioneer's side is what its manuals and spec pages publish, or a unit measured
+from the outside (screen, network, line out), never its firmware. A lead is
+only claimed where both sides have a number; within 10 % is called level.
+"Not published" rows are still to be measured on a real unit.
+
+<!-- bench-vs-pioneer:start -->
+| | Stock Pioneer | OpenDeck | |
+|---|---|---|---|
+| Link beat timing: sd of the beat interval at one receiver | XDJ-1000MK2: 1.33 ms | 1.23 ms (desktop) | level |
+| SYNC: heard beat against the master, drift over 90 s | CDJ-3000, XDJ-1000MK2: not published | 0.22 ms/min worst (desktop +0.06, r36 +0.22, skew -0.03; skew: the master's clock 32 ppm off) | to measure on Pioneer hardware |
+| Analysed tempo error on tracks of known tempo | rekordbox: not published | 3.05 ppm worst (1.1 ms of drift over a 6-minute track) | to measure on Pioneer hardware |
+| Beat-grid time resolution | rekordbox export: 1 ms (each beat stored in whole milliseconds) | one sample (0.021 ms at 48 kHz) | OpenDeck ahead (48×) |
+| Highest sample rate a file can have | CDJ-3000: 96 kHz (XDJ-1000MK2: 48 kHz) | 192 kHz tested, converted to the output's rate on load | OpenDeck ahead (2.0×) |
+| File formats | CDJ-3000: MP3, AAC, WAV, AIFF, ALAC, FLAC; 16/24-bit | the same, plus Ogg Vorbis, 32-bit and float WAV, 32-bit FLAC | OpenDeck plays more |
+| Tempo fader step at ±6 % | CDJ-3000, XDJ-1000MK2: 0.02 % (±10/±16: 0.05 %, WIDE: 0.5 %) | continuous; the controller's fader sets the step (a 7-bit MIDI fader at ±6: 0.09 %) | depends on the controller |
+| Hot cues / memory points per track | CDJ-3000: 8 / 10 | 8 / 10 | level |
+| Track load to waveform and beat grid (a 5-minute MP3, analysed on the deck) | CDJ-3000, XDJ-1000MK2: not published | 0.59 s to waveform and grid, playable at 0.24 s (desktop, median of 5) | to measure on Pioneer hardware |
+| Price | CDJ-3000: $2,299 at launch (2020) | free (GPL v2); runs on a computer you already have, or a ~$80 Raspberry Pi 5 | — |
+<!-- bench-vs-pioneer:end -->
+
+Sources, method and the full list:
+**[docs/benchmarks-vs-pioneer.md](docs/benchmarks-vs-pioneer.md)**.
+`make bench-vs-pioneer` measures OpenDeck's side again on your machine and
+rewrites the table; the figures live in `tools/bench/figures.json`.
 
 ---
 
@@ -71,7 +97,8 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 **Playing**
 - PLAY / CUE with hold-to-preview and back-cue; AUTO CUE with a level setting.
 - Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate) in
-  rekordbox's colours, and memory cues.
+  rekordbox's colours, and memory cues; the ones you set are kept per track
+  across launches.
 - Loops: IN / OUT (IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP,
   QUANTIZE for cues and loops.
 - SLIP: loops, held hot cues and scratches; the track runs on underneath.
@@ -114,9 +141,8 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
     playhead.
   - 🧪 A stemd server, so CDJ-3000s running cdj3k-mods get stems split by
     OpenDeck; and a stemd client for stems from a GPU box.
-- 📋 rekordbox's colour waveforms, cue comments on screen, OpenDeck cues
-  saved across launches, OneLibrary sticks, sorting / TRACK FILTER / KEY
-  SYNC.
+- 📋 rekordbox's colour waveforms, cue comments on screen, OneLibrary
+  sticks, sorting / TRACK FILTER / KEY SYNC.
 
 **Analysis** (for tracks rekordbox has not analysed)
 - BPM and beat grid: 222 of 226 tempos exact on a test stick, grids a median
@@ -167,7 +193,7 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 **Platforms**
 - Linux x86_64 / aarch64, Windows, macOS, Android and iOS from one `v*` tag;
   OpenDeck DJ on the App Store.
-- Raspberry Pi 5 at 60 fps; Pi Zero W at 50 fps (below).
+- Raspberry Pi 5 at 60 fps; Pi Zero W at 50 fps ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - 🧪 A VST3 / CLAP plugin: the deck inside a DAW, any number of decks per
   host, Pitch, Play, Cue and Platter automatable for juggling and
   scratching. Built for Linux, Windows and macOS (universal) on every
@@ -191,7 +217,6 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 - rekordbox's colour waveforms, read from sticks and passed through to CDJs
   (its hot cue colours and loops already are).
 - A set of test sticks covering everything rekordbox writes.
-- Cues set on OpenDeck saved across launches.
 - The remaining CDJ-3000 screen work:
   [docs/TODO-cdj-3000.md](docs/TODO-cdj-3000.md).
 - Mods: OpenDeck as an engine, with the CDJ-3000 and XDJ-1000MK2 players
@@ -201,51 +226,31 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
 
 ---
 
-## Hardware targets
+## Where it runs
 
-**Raspberry Pi 5.** The reference board. 60 fps with 0.12 ms frame jitter,
-about 0.6 of one core while playing with key lock on. wgpu runs on DRM/KMS
-with no X server. A Pi 4 runs it too, with the timestretcher taking most of a
-core. A Pi Zero W (one ARMv6 core) plays cleanly on the SDL renderer with the
-WSOLA key lock. Measured 2026-11-24 on the current build (60 s MP3, key lock
-on, no audio dropouts in any run):
+- **iPad and iPhone:** the App Store app, rendering through Metal. Pro DJ
+  Link works over Wi-Fi or a USB ethernet adapter.
+- **Windows, macOS, Linux:** prebuilt releases, or as a VST3 / CLAP plugin in
+  a DAW.
+- **Android:** an APK (not on Google Play).
+- **Small boards:** the Raspberry Pi 5 plays at 60 fps on about 0.6 of one
+  core; a Pi 4, a Pi Zero W (on the SDL renderer) and the R36 handhelds run it
+  too. Measurements: [docs/BENCHMARKS.md](docs/BENCHMARKS.md); bring-up:
+  [docs/reference/raspberry-pi.md](docs/reference/raspberry-pi.md) and
+  [deploy/r36/README.md](deploy/r36/README.md).
 
-| Pi Zero W, playing | XDJ layout (1024×600) | CDJ-3000 layout (1280×830) |
-|---|---|---|
-| Straight to the screen (KMSDRM, no desktop) | **50 fps**, 20 ms a frame | 21 fps, 47 ms a frame |
-| Under the desktop (labwc) | 18 fps | 11 fps |
+Any screen works: the CDJ-3000 screen is drawn at the unit's 1280×720 and the
+XDJ-1000MK2 layout at 1024×600, both laid out in fractions of the window.
+Controls are a touch screen, keyboard, or any USB MIDI controller mapped in
+`controllers.toml`.
 
-**R36 handhelds** (RK3326, experimental). The R36S / R36 Ultra family gets a
-build for their older system images and a port zip on every release (ArkOS,
-dArkOS, ROCKNIX, EmuELEC), with the pad as the deck's controls:
-`deploy/r36/README.md`. Run on an R36 under EmuELEC 4.7 at ~58 fps, on DJ
-Link beside an XDJ-1000MK2 through a USB Ethernet adapter.
+### Hardware (experimental)
 
-On a Zero W, run it without the desktop and with `OPENDECK_SKIN=xdj`.
-Bring-up, build and the gaps to expect are in
-**`docs/reference/raspberry-pi.md`**. Measurements are in
-**`docs/BENCHMARKS.md`**.
-
-**iPad and iPhone.** The same crates build into the iOS app (`ios/`),
-rendering through Metal. Pro DJ Link works over Wi-Fi or a USB ethernet
-adapter with no special entitlement.
-
-**Desktop and Android.**
-- Any Linux, Windows or Mac machine runs it.
-- Android runs it as an APK (not on Google Play).
-
-**A control surface.** Today the controls are:
-- any USB MIDI controller, mapped in `controllers.toml`;
-- PCF8574 I2C button boards on the Pi.
-
-The ADK-1000 panel board (RP2350 hub) is generated and routed but not made
-([hardware/](hardware/README.md)).
-
-**Display: any screen.**
-- The CDJ-3000 screen is drawn at the unit's 1280×720 and scales to any
-  window.
-- The XDJ-1000MK2 layout is 1024×600.
-- Both are laid out in fractions of the screen.
+Physical builds are side projects for now, not something to buy or build
+against: the ADK-1000 panel board (RP2350 hub, generated and routed, not
+made), PCF8574 I2C button boards on the Pi, jog-wheel rigs and enclosure CAD.
+They live in [hardware/](hardware/README.md) and
+[docs/hardware/](docs/hardware/control-surfaces.md).
 
 ---
 

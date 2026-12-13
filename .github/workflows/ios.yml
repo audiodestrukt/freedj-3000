@@ -35,12 +35,18 @@ on:
         description: Upload to TestFlight (only consulted when the caller was manually dispatched)
         type: boolean
         default: true
+    outputs:
+      testflight:
+        description: uploaded, failed or skipped
+        value: ${{ jobs.build-and-upload.outputs.testflight }}
 
 permissions:
   contents: read
 
 jobs:
   build-and-upload:
+    outputs:
+      testflight: ${{ steps.testflight.outputs.testflight }}
     # macos-26 ships Xcode 26 (iOS 26 SDK) — App Store Connect rejects
     # uploads built with anything older.
     runs-on: macos-26
@@ -212,8 +218,15 @@ jobs:
             build/ipa/dSYMs-*.zip
           if-no-files-found: error
 
+      # The upload may fail without failing the job (#84): an App Store
+      # Connect outage must not hold back the GitHub release of every other
+      # platform. The .ipa is already an artifact above; the outcome goes out
+      # as `testflight`, and the step after fails the job unless this is a
+      # release (v*) tag, so a failed ios-v* upload is still red.
       - name: Export and upload to TestFlight
+        id: upload
         if: github.event_name != 'workflow_dispatch' || inputs.testflight
+        continue-on-error: true
         env:
           KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
@@ -225,6 +238,21 @@ jobs:
             -authenticationKeyPath ~/private_keys/AuthKey_${KEY_ID}.p8 \
             -authenticationKeyID "$KEY_ID" \
             -authenticationKeyIssuerID "$ISSUER_ID"
+
+      - name: TestFlight outcome
+        id: testflight
+        if: always()
+        env:
+          OUTCOME: ${{ steps.upload.outcome }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+        run: |
+          case "$OUTCOME" in
+            success) echo "testflight=uploaded" >> "$GITHUB_OUTPUT" ;;
+            failure) echo "testflight=failed" >> "$GITHUB_OUTPUT"
+                     echo "::warning title=TestFlight upload failed::The .ipa built; re-run the iOS job (gh workflow run ios.yml --ref ios-v<version>) to upload it."
+                     [ "$RELEASE_TAG" = true ] || exit 1 ;;
+            *)       echo "testflight=skipped" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       - name: Clean up key + keychain
         if: always()

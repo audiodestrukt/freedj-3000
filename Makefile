@@ -53,7 +53,7 @@ ios_app        = $(shell cd ios && xcodebuild -project freedj.xcodeproj -scheme 
                    | awk '/ BUILT_PRODUCTS_DIR =/{print $$3}')/freedj.app
 
 .DEFAULT_GOAL := help
-.PHONY: deckbench link-pair-suite mini7 help build debug web web-serve tidy relink plugin reaper-demo reaper-mixer reaper-mixer-check reaper-routine ios ios-device ios-sim run chrome dev two-deck link-pair beat virtual-cdj shot shots-appstore check fmt clippy test perf cad clean reference distclean
+.PHONY: deckbench link-pair-suite link-drift-suite mini7 help build debug web web-serve tidy relink plugin reaper-demo reaper-mixer reaper-mixer-check reaper-routine ios ios-device ios-sim run chrome dev two-deck link-pair beat virtual-cdj shot shots-appstore check fmt clippy test perf bench-vs-pioneer cad clean reference distclean
 
 ## ── Build ──────────────────────────────────────────────────────────────────
 
@@ -209,6 +209,10 @@ link-pair-suite: ## Two OpenDecks on Link with each other (loopback): AUTO maste
 	$(CARGO) build --release -p opendeck-app
 	python3 tools/deckbench/pair.py
 
+link-drift-suite: ## SYNC over minutes: a synced OpenDeck's Link beats AND its audio against a CDJ master (desktop, R36 settings, Bungee)
+	$(CARGO) build --release -p opendeck-app
+	python3 tools/deckbench/drift.py
+
 check: ## Type-check the whole workspace
 	$(CARGO) check --workspace
 
@@ -223,6 +227,10 @@ test: ## Run tests
 
 perf: ## Run the DSP real-time-factor guard, printing the measured RTF
 	$(CARGO) test --release -p opendeck-timestretch perf -- --nocapture
+
+bench-vs-pioneer: build ## Measure OpenDeck against stock Pioneer figures; rewrites docs/benchmarks-vs-pioneer.md + the README table (PROBES=grid,downbeat,load,drift)
+	python3 tools/bench/vs_pioneer.py --write $(if $(PROBES),--probes $(PROBES),) $(if $(TRACK),--track $(TRACK),)
+	python3 tools/bench/test_vs_pioneer.py
 
 cad: ## Build the hardware CAD parts to STL (hardware/cad/build/)
 	python3 hardware/cad/jog_wheel.py

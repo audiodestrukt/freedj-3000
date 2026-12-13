@@ -7,6 +7,11 @@ on the desk, a phone that films at 240 fps, and a two-channel recorder — the
 procedures are below so they come out comparable. Add a row when something
 new is measured; replace an open cell with the number and the date.
 
+The README's comparison table (published Pioneer specs beside OpenDeck's
+measured figures) is generated from `tools/bench/figures.json` into
+[docs/benchmarks-vs-pioneer.md](../benchmarks-vs-pioneer.md); a number
+measured here goes into that file too.
+
 This page is the source for the blog post
 `audiodestrukt.com/blog/posts/pi-vs-xdj-1000-performance.html`. The post
 quotes this table; update here first.

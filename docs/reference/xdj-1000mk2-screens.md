@@ -188,20 +188,12 @@ the countdown becomes real; until then, dashes are correct parity, not a bug.
 - Above the track number: TRACK or SINGLE, following the play-mode setting.
 - REMAIN caption appears when the time display counts down.
 
-## Downbeat / beat-1 is not truly detected yet
+## Downbeat / beat 1
 
-Which beat is "one" (the bar's downbeat) is only as good as the beat grid's
-*phase*. freedj's grid (`crates/analysis/src/beat.rs`) anchors on a strong
-onset and leaves `downbeat_offset = 0`, so whichever beat the anchor lands on
-becomes beat 1 — the bar boundary can be off by 1–3 beats. On a CDJ the
-downbeat comes from the rekordbox grid (or the first memory cue you set), which
-pins beat 1 deliberately.
-
-So the phase meter's bar row and the (future) Bars countdown inherit an
-arbitrary bar phase until either:
-- the beat-grid analysis learns a real downbeat (bar-level onset weighting), or
-- we implement setting the beat-1 / initial memory cue (part of the cue engine,
-  WORKSTREAMS C2, deferred).
-
-Confirmed with a real track 2026-08-26: the detected downbeat did not line up
-with the musical "one". Not a rendering bug — the grid phase is unset.
+Which beat is "one" (the bar's downbeat) comes from the grid's
+`downbeat_offset`. On a CDJ it is the rekordbox grid's (or one set by hand).
+Until 2026-12-13 freedj's analysed grid left it at 0, so the file's first
+beat was always beat 1 and a track opening on a pickup had every bar off by
+the pickup's length (seen on a real track 2026-08-26). The analyser now puts
+beat 1 where the bass comes in (`beat::downbeat_phase`, #7); SHIFT GRID (CUE)
+sets it by hand where that guess is wrong.

@@ -141,7 +141,7 @@ pub struct Analysis {
     pub rgb_preview: Vec<u8>,
     pub rgb_detail:  Vec<u8>,
     /// Phrase analysis: the `.EXT` PSSI section exactly as rekordbox writes
-    /// it (masked), from [`opendeck_analysis::phrase::detect`].  Empty = none.
+    /// it (masked), from [`opendeck_analysis::phrase::detect_with`].  Empty = none.
     pub phrases:    Vec<u8>,
     pub has_art:    bool,
 }
@@ -160,7 +160,9 @@ impl Analysis {
         let (preview, detail) = waveform_blobs(wave, frames, sr);
         let (band_preview, band_detail) = three_band(wave, frames, sr);
         let (rgb_preview, rgb_detail) = rgb_waveforms(wave, frames, sr);
-        let song = opendeck_analysis::phrase::detect(&beats, wave, frames, sr);
+        // Phrases start on the grid's own bars (rekordbox's, a hand-set beat 1
+        // or the analysed one), so a phrase marker sits on a bar line.
+        let song = opendeck_analysis::phrase::detect_with(&beats, wave, frames, sr, true);
         let phrases = if song.phrases.is_empty() { Vec::new() } else { opendeck_analysis::phrase::encode_pssi(&song, true) };
         Analysis {
             title:   tags.title.clone().unwrap_or_default(),
@@ -535,7 +537,8 @@ const CACHE_MAGIC: &[u8; 4] = b"ODLA";
 // 3: tempo + phase fitted together, grids on rekordbox's timing.
 // 4: 3-band waveforms, 5: RGB waveforms, 6: phrases, 7: detected keys for untagged tracks.
 // 8: grids of 88.2 kHz+ files analysed at ≤48 kHz (were ~4 ms early).
-const CACHE_VERSION: u16 = 8;
+// 9: beat 1 where the bass comes in (was the file's first beat); phrases on it.
+const CACHE_VERSION: u16 = 9;
 
 fn cache_key(path: &Path) -> Option<String> {
     let md = std::fs::metadata(path).ok()?;

@@ -53,6 +53,15 @@ jobs:
       - name: Check the clock
         run: tools/ci/check-clock.sh
 
+      # A failed TestFlight upload must not hold back the release (#84).
+      - name: Check the release gates
+        run: tools/ci/check-release-gates.py
+
+      # The README's Pioneer comparison is generated from tools/bench/figures.json
+      # and may claim a lead only with a number on both sides.
+      - name: Check the Pioneer comparison
+        run: python3 tools/bench/test_vs_pioneer.py
+
       - name: Build workspace
         run: cargo build --workspace
 

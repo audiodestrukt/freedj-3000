@@ -36,7 +36,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Sorting, TRACK FILTER, KEY SYNC (CDJ-3000 screen) | 📋 | — |
 | From rekordbox sticks: hot cue colours, memory cue colours and comments, read from the `.EXT` (USB and LINK) and passed on to CDJs | ✅ byte-built tests; a CDJ-3000 (emulator) draws the colours | All |
 | From rekordbox sticks, local or on a linked player: hot loops as loops (the pad starts the loop), memory loops (CALL sets the loop RELOOP enters), both served on to other players as loops; rekordbox's phrases on screen | ✅ | All |
-| From rekordbox sticks: its colour waveforms on load (today OpenDeck shows its own analysis), cue comments on screen; cues set on OpenDeck saved across launches | 📋 | — |
+| From rekordbox sticks: its colour waveforms on load (today OpenDeck shows its own analysis), cue comments on screen | 📋 | — |
 | OneLibrary sticks (rekordbox's new encrypted USB library, read by the CDJ-3000X); today OpenDeck reads the Device Library (`export.pdb`) that rekordbox 7.2.11+ writes alongside it | 📋 | — |
 
 ## Analysis
@@ -52,14 +52,15 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Key detection for untagged tracks (72 % exact vs rekordbox on a house stick) | ✅ | All |
 | Phrase analysis served as rekordbox PSSI (phrase starts P 0.70 / R 0.73 vs rekordbox on 31 house tracks; mood needs more genres) | 🧪 a CDJ-3000 (fw 3.22, emulator) fetches it but draws no phrases: its WAVEFORM DIVISIONS setting does not appear, for OpenDeck or for a rekordbox 6.8 stick | All |
 | Phrases on OpenDeck's screen (CDJ-3000 screen, MENU → WAVEFORM DIVISIONS: PHRASE, the default, or TIME SCALE): the strip under the overall waveform shows each phrase in rekordbox's colours with its label (Intro, Up, Down, Chorus, Outro; Verse / Bridge for mid and low moods) and the fill-ins; from the stick's rekordbox analysis (`.EXT` PSSI) when it has it, else OpenDeck's own | ✅ | All (CDJ-3000 screen) |
-| Downbeat (bar 1) detection; drum & bass at full tempo; 4:5 / 2:3 tempo mistakes | 📋 | — |
+| Downbeat (bar 1): beat 1 where the bass comes in (27 of 31 as rekordbox's on house tracks; a pickup intro counts in) | ✅ | All |
+| Drum & bass at full tempo; 4:5 / 2:3 tempo mistakes | 📋 | — |
 
 ## Playing
 
 | Feature | Status | Where |
 |---|---|---|
 | PLAY / CUE with hold-to-preview and back-cue, AUTO CUE (with level setting) | ✅ | All |
-| Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate), memory cues; rekordbox's hot cue colours on pads and waveforms | ✅ | All |
+| Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate), memory cues; rekordbox's hot cue colours on pads and waveforms; cues set on OpenDeck kept per track across launches (`cues.json`; the file and the stick are never written) | ✅ | All |
 | Loops: manual IN / OUT (IN sets the cue point too, as IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP | ✅ | All |
 | Direction lever: REV, SLIP REV (on the grid with QUANTIZE); BEAT JUMP and QUANTIZE values; WAVEFORM CURRENT POSITION (CENTER / LEFT) | ✅ | All |
 | QUANTIZE for cues and loops | ✅ | All |
@@ -107,17 +108,18 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 |---|---|---|
 | Appears as a player: announce, beats, status (the CDJ-3000's long status with the active loop, the shorter one to older players) | ✅ tested on an XDJ-1000MK2 | All |
 | PLAYER No. AUTO: claims a free player number like a CDJ (tries 4, 5, 6, 3, 2, 1), defends it, moves on a collision; or set 1–6 (5–6 need a 6-player network) | 🧪 tested between OpenDecks, not yet real players | All |
-| SYNC to the master's tempo and phase; a jog nudge while synced is kept as an offset | ✅ | All |
+| SYNC to the master's tempo and phase; a jog nudge while synced is kept as an offset | ✅ beats on Link; ⚠️ heard late by any output latency the device does not report (PipeWire: ~70 ms; `OPENDECK_OUTPUT_LATENCY_MS`), `make link-drift-suite` | All |
 | MASTER, handoff both ways | ✅ tested on an XDJ-1000MK2; OpenDeck↔OpenDeck both ways with the pitch followed, a master leaving and a deck coming back (`make link-pair-suite`) | All |
 | LINK: browse and load from other players' USB / SD and from rekordbox (dbserver + NFS), with their grids, cues, cue colours, loops and phrases (a CDJ-3000 serves no cues over dbserver, so a player's are read from the stick's ANLZ files over NFS, as a player does; rekordbox's come from its dbserver cue list): every category a CDJ-3000 lists, its BROWSE table with PREVIEW waveforms and covers, the right-hand pane, metadata for tracks whose tags lack it; connecting never blocks the deck | ✅ two CDJ-3000s and the emulator; blue previews checked row by row against the unit; 3-band previews drawn short (#59); rekordbox's cues tested against our own dbserver and a captured CDJ-3000 cue list, not yet a live rekordbox | All |
 | Players browsing OpenDeck: ARTIST, ALBUM, TRACK, KEY, PLAYLIST, HISTORY, MATCHING, FILE NAME | ✅ CDJ-3000 (emulator); menu rows are the CDJ-3000's 16-field shape, older players unchecked (#62) | All |
 | Takes tempo master by itself when playing with no master on the network (2 s), as a CDJ does; two that took it at once settle on one within a second or so | ✅ unit tests; two OpenDecks pressing PLAY together over a 150 ms link (`make link-pair-suite`); CDJ behaviour seen on the emulator | All |
 | WAVEFORM view ("stacked waveform") on our CDJ-3000 screen: the tempo master's waveform, beat grid and loop above ours, fetched from its database; INFO tabs per player; MASTER PLAYER while we are master | ✅ a real CDJ-3000 (fw 6.66, PR #54) and the emulator | All (CDJ-3000 screen) |
 | As tempo master, our waveform in other CDJ-3000s' WAVEFORM view ("stacked waveform"): they fetch our waveform, grid and cues on each track we load | ✅ two emulated CDJ-3000s (2026-11-20); real unit untested | All |
-| Serve our own music to other decks (metadata, grid, waveforms, art, hot and memory cues: the loaded track's as set on OpenDeck, every other track's from a rekordbox export on the served stick; OpenDeck's own cues on other tracks are not saved yet, #65) | ✅ OpenDeck→OpenDeck; a CDJ-3000 lists, browses (ARTIST, ALBUM, TRACK, PLAYLIST, FILE NAME, with PREVIEW, BPM and KEY columns), loads and plays it with its waveforms, shows the hot cues (A–H) and memory cues set on OpenDeck, and its hot cue pads jump to them (emulator, 2026-11-14); a stick's rekordbox cues for any track: end-to-end test over dbserver, not yet on a unit; Deckbench reads OpenDeck's waveform and grid (`make deckbench`); XDJ untested | All |
+| Serve our own music to other decks (metadata, grid, waveforms, art, hot and memory cues: the loaded track's as set on OpenDeck, every other track's as last set on OpenDeck, else from a rekordbox export on the served stick) | ✅ OpenDeck→OpenDeck; a CDJ-3000 lists, browses (ARTIST, ALBUM, TRACK, PLAYLIST, FILE NAME, with PREVIEW, BPM and KEY columns), loads and plays it with its waveforms, shows the hot cues (A–H) and memory cues set on OpenDeck, and its hot cue pads jump to them (emulator, 2026-11-14); a stick's rekordbox cues for any track: end-to-end test over dbserver, not yet on a unit; Deckbench reads OpenDeck's waveform and grid (`make deckbench`); XDJ untested | All |
 | The playing track's metadata, grid, waveforms and phrases answer a lookup by the ID our status names, from the moment it loads, wherever the file came from (for other players and Pro DJ Link lighting controllers) | ✅ unit-tested; lighting hardware untested | All |
 | CDJ-3000 Absolute Position packets (playhead ms, length, pitch, BPM every 30 ms on 50001, to each device as a CDJ-3000 sends them) for lighting / video / timecode tools | ✅ measured on a test network; untested with the tester's tool | All |
 | Works over Wi-Fi or ethernet; survives iOS backgrounding | ✅ | All |
+| Sound keeps going when the output changes or dies: headphones in or out, AirPlay or Bluetooth on or off, a USB card pulled and put back, the iOS media server reset, a call ending; the output is rebuilt (on an error, on callbacks stopping for 2 s, or when iOS says the route changed) | ✅ Linux on hardware; 🧪 others unit-tested, not yet tried on a device | All |
 | FOLLOW: mirror another player (`--follow N`): load what it loads over LINK, show its playhead, PLAY, pitch, MASTER, SYNC; never plays, sends nothing | 🧪 end-to-end test over loopback; a recorded XDJ-1000MK2 replayed (every beat within 2.5 ms); an emulated CDJ-3000 3.22 on its beats alone: median 2.5 ms, p95 22 ms, no beat slips over six pauses; from its position packets: median 0 ms, p95 7 ms; an emulated XDJ-1000MK2 1.45 (cdj-nxs2-qemu) through pauses and ±2.5 %: every beat run on to within a median of 0.9 ms, p95 2.6 ms. An original CDJ-2000 (pre-nexus) names no beat: track and PLAY only, no playhead. A player with no dbserver that shares its stick over NFS (freedj-esp's CDJ-2000 firmware) loads through the stick's export.pdb by rekordbox ID: unit-tested on our NFS server; end to end against the firmware on its emulator (djlink0): the 10.6 MB track in 2.4 s with the stick's grid, the playhead within ±1.2 ms of its beat packets, pause held within 1.2 ms of the deck's A real XDJ not yet | All |
 | DJM mixer channel assignment of player numbers | 📋 | — |
 | Read a CDJ-3000's USB over LINK | ✅ emulator: 226 tracks, audio, analysis, KEY's related-key levels | All |

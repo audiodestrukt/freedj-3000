@@ -30,6 +30,7 @@ mod follow;
 pub mod chrome;
 mod cpumeter;
 mod grids;
+mod cuestore;
 mod input;
 mod media;
 mod surface;
@@ -758,6 +759,8 @@ struct DeckApp {
     grid_orig:    Option<BeatGrid>,
     /// Hand-corrected grids by track path (grids.json).
     grids:        grids::GridStore,
+    /// Cues set on the deck, by track path (cues.json).
+    cues:         cuestore::CueStore,
     screen_mode:  ScreenMode,
     browser:      Browser,
     /// TAG LIST — the on-the-fly playlist; persisted (see taglist.rs).
@@ -922,13 +925,14 @@ struct DeckApp {
     wave_hold_resume:  bool,
     /// Memory points (interleaved sample indices, sorted): rekordbox's from the
     /// ANLZ on load, plus any set with MEMORY.  CALL ◀▶ steps through them;
-    /// DELETE removes the one the deck is cued at.  In-session for now.
+    /// DELETE removes the one the deck is cued at.  Kept per track (cues.json).
     memory_cues:       Vec<u64>,
     /// The loaded track's own tags (ID3 etc.) — title/artist for the title bar
     /// and the INFO screen.
     track_tags:        opendeck_decode::TrackTags,
     /// Hot cues A–H (interleaved sample index, or empty): rekordbox's from the
-    /// ANLZ on load, plus any set from the PERFORM pads.  In-session for now.
+    /// ANLZ on load, plus any set from the PERFORM pads.  Kept per track
+    /// (cues.json).
     hot_cues:          [Option<u64>; 8],
     /// What rekordbox says about each cue beyond its position: colour and
     /// comment (hot cues A–H by slot; memory points by position).  A cue set
@@ -1313,6 +1317,7 @@ impl DeckApp {
             beat_grid,
             grid_orig,
             grids,
+            cues: cuestore::CueStore::open(),
             screen_mode: match std::env::var("OPENDECK_SCREEN").as_deref() {
                 Ok("browse")  => ScreenMode::Browse,
                 Ok("info")    => ScreenMode::Info,
@@ -1666,7 +1671,7 @@ impl DeckApp {
                     self.memory_cues.sort_unstable();
                     let sr_ch = self.audio.sample_rate as f64 * ch as f64;
                     log::info!("memory: set at {:.2}s ({} points)", c as f64 / sr_ch, self.memory_cues.len());
-                    self.serve_deck_cues();
+                    self.cues_edited();
                 }
             }
             Event::Deck(ControlEvent::MemoryCueCall { next }) => {
@@ -1705,7 +1710,7 @@ impl DeckApp {
                     Some(i) => {
                         self.memory_cues.remove(i);
                         log::info!("memory: deleted point at cue ({} left)", self.memory_cues.len());
-                        self.serve_deck_cues();
+                        self.cues_edited();
                     }
                     None => log::info!("memory: no point at the cue to delete"),
                 }
@@ -1721,7 +1726,7 @@ impl DeckApp {
                     self.cue_looks.hot_loop_end[s] = None;
                     let sr_ch = self.audio.sample_rate as f64 * ch as f64;
                     log::info!("hot cue {}: set at {:.2}s", (b'A' + slot) as char, pos as f64 / sr_ch);
-                    self.serve_deck_cues();
+                    self.cues_edited();
                 }
             }
             Event::Deck(ControlEvent::HotCueRelease { slot }) => self.slip_hold_end(Some(slot)),
@@ -1748,7 +1753,7 @@ impl DeckApp {
                     self.cue_looks.hot[slot as usize] = CueLook::default();
                     self.cue_looks.hot_loop_end[slot as usize] = None;
                     log::info!("hot cue {}: deleted", (b'A' + slot) as char);
-                    self.serve_deck_cues();
+                    self.cues_edited();
                 }
                 self.perform_delete = false;
             }
@@ -2379,6 +2384,39 @@ impl DeckApp {
     fn serve_deck_cues(&self) {
         let cues = served_cues(&self.hot_cues, &self.memory_cues, &self.cue_looks, self.audio.sample_rate, self.audio.channels as u32);
         update_served(&self.link, &self.path, |t| t.cues = cues);
+    }
+
+    /// After a hot cue or memory point was set or deleted on the deck: peers
+    /// see it, and it is remembered for this track (cues.json).
+    fn cues_edited(&self) {
+        self.serve_deck_cues();
+        let plain = std::array::from_fn(|i| self.cue_looks.hot[i].is_plain());
+        let saved = cuestore::SavedCues::from_samples(&self.hot_cues, &self.cue_looks.hot_loop_end, plain, &self.memory_cues,
+                                                      self.audio.sample_rate, self.audio.channels as u32);
+        self.cues.set(&cuestore::key(&self.path), &saved);
+    }
+
+    /// The cues remembered for the track just loaded, over the stick's: each
+    /// back at its place at this deck's rate.  A memory point that is one of
+    /// the stick's (within a few samples) keeps its exact position, so its
+    /// colour, comment and loop still find it.
+    fn restore_cues(&mut self) {
+        let Some(s) = self.cues.get(&cuestore::key(&self.path)) else { return };
+        let (sr, ch) = (self.audio.sample_rate, self.audio.channels as u32);
+        let at = |secs: f64| cuestore::SavedCues::to_samples(secs, sr, ch);
+        self.hot_cues = s.hot.map(|p| p.map(at));
+        self.cue_looks.hot_loop_end = s.hot_loop_end.map(|p| p.map(at));
+        for i in 0..8 { if s.plain[i] || s.hot[i].is_none() { self.cue_looks.hot[i] = CueLook::default(); } }
+        let tol = ch as u64 * 64;
+        let stick = std::mem::take(&mut self.memory_cues);
+        self.memory_cues = s.memory.iter().map(|&t| {
+            let p = at(t);
+            stick.iter().copied().find(|&m| m.abs_diff(p) <= tol).unwrap_or(p)
+        }).collect();
+        self.memory_cues.sort_unstable();
+        self.memory_cues.dedup();
+        log::info!("cues: {} hot, {} memory from cues.json", self.hot_cues.iter().flatten().count(), self.memory_cues.len());
+        self.serve_deck_cues();
     }
 
     /// After a GRID ADJUST edit: the Link sender follows the new grid, and it
@@ -3811,6 +3849,7 @@ impl DeckApp {
         self.perform_delete = false;
         if p.total > 0 { self.audio.load_streaming(Arc::clone(&p.samples), p.total, deck_sr, p.ch as u8)?; }
         else { self.audio.load_samples(Arc::clone(&p.samples), deck_sr, p.ch as u8)?; }
+        self.restore_cues();
         if let Some(r) = self.renderer.as_mut() {
             r.set_waveform(&p.waveform);
             // RGB colours from rekordbox's own RGB waveform when the track
@@ -4973,6 +5012,8 @@ pub(crate) struct CueLook {
 }
 
 impl CueLook {
+    /// No colour, code or comment: a cue set on the deck.
+    fn is_plain(&self) -> bool { self.code == 0 && self.rgb.is_none() && self.comment.is_empty() }
     fn of(c: &opendeck_rekordbox::RbCue) -> CueLook {
         CueLook { code: c.color_code, rgb: c.rgb, comment: c.comment.clone() }
     }
@@ -7519,6 +7560,54 @@ mod anlz_grid_tests {
         assert!(d.hot_cues[0].is_some());
         assert_eq!(d.cue_looks.hot_rgb()[0], None, "a pad set on the deck is a plain cue");
     }
+    /// #65 on a rekordbox stick track: a pad set on the deck over one of the
+    /// stick's is remembered (plain, not in rekordbox's colour) and the
+    /// stick's other cues keep their colours, comments and places; the
+    /// stick's files are never written.
+    #[test]
+    fn a_pad_set_over_a_stick_cue_is_remembered_plain() {
+        use opendeck_rekordbox::fixtures::{dat_and_ext, pqtz, FxCue};
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("t.wav");
+        super::stream_load_tests::wav(&wav, 48_000, 40.0, 0.0);
+        let red = (0xe6, 0x28, 0x28);
+        let (dat, ext) = dat_and_ext(pqtz(120.0, 0, 80),
+            &[FxCue { ms: 1_000, code: 2, comment: "intro", ..Default::default() }],
+            &[FxCue { hot: 1, ms: 4_000, code: 0x2a, rgb: red, comment: "drop", ..Default::default() },
+              FxCue { hot: 2, ms: 8_000, code: 0x09, rgb: (0, 0xe0, 0xff), ..Default::default() }]);
+        std::fs::write(dir.path().join("ANLZ0000.DAT"), &dat).unwrap();
+        std::fs::write(dir.path().join("ANLZ0000.EXT"), &ext).unwrap();
+        let store = dir.path().join("cues.json");
+        let load = |d: &mut DeckApp| {
+            let prep = Prep { deck_sr: deck_harness::SR, deck_ch: 2, auto_cue: true, auto_cue_level_db: -48.0,
+                              cache_dir: dir.path().join("cache"), link: None, load_gen: Arc::new(AtomicU64::new(0)), gen: 0,
+                              spawn: spawn::threads() };
+            let (tx, rx) = mpsc::channel();
+            DeckApp::prepare_local(prep, wav.clone(), Some(dir.path().join("ANLZ0000.DAT")), &tx).unwrap();
+            drop(tx);
+            let Some(LoadMsg::Ready(p)) = rx.into_iter().next() else { panic!("loaded") };
+            d.apply_prepared(p).unwrap();
+        };
+        let at = |secs: f64| Some(deck_harness::deck_samples(secs));
+
+        let mut d = deck_harness::deck(2.0);
+        d.cues = cuestore::CueStore::at(store.clone());
+        load(&mut d);
+        d.smoothed_pos = deck_harness::deck_samples(6.0) as f64;
+        d.send(ControlEvent::HotCueSet { slot: 0 });
+        drop(d);
+
+        let mut d = deck_harness::deck(2.0);
+        d.cues = cuestore::CueStore::at(store);
+        load(&mut d);
+        assert_eq!(&d.hot_cues[..2], &[at(6.0), at(8.0)], "A where it was set on the deck, B the stick's");
+        assert_eq!(&d.cue_looks.hot_rgb()[..2], &[None, Some((0, 0xe0, 0xff))], "A plain, B in the stick's colour");
+        assert_eq!(d.memory_cues, vec![deck_harness::deck_samples(1.0)]);
+        let served = served_cues(&d.hot_cues, &d.memory_cues, &d.cue_looks, d.audio.sample_rate, 2);
+        assert_eq!(served.iter().find(|c| c.hot == 0).unwrap().comment, "intro", "the stick's memory point keeps its comment");
+        assert_eq!(std::fs::read(dir.path().join("ANLZ0000.DAT")).unwrap(), dat, "the stick's analysis is untouched");
+    }
+
     // Gated: OPENDECK_TEST_RB=/run/media/dan/CDJ1
     #[test]
     fn grid_from_anlz_matches_rekordbox() {
@@ -7989,6 +8078,7 @@ fn start_media_server(root: &std::path::Path, player: opendeck_dbserver::server:
     use opendeck_nfs::server::NfsServer;
     let scanned = opendeck_mediaserver::scan(root, "OpenDeck")?;
     let n = scanned.files.len() as u32;
+    saved_cues_into(&scanned, &cuestore::CueStore::open());
     // Our status reports a loaded file by its ID here, so peers can look it up.
     if let Ok(mut m) = link.served.lock() {
         m.extend(scanned.files.iter().map(|(id, p)| (std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()), *id)));
@@ -8000,6 +8090,18 @@ fn start_media_server(root: &std::path::Path, player: opendeck_dbserver::server:
     log::info!("media server: {n} tracks under {} — nfs portmap {} nfsd {}, dbserver {}", root.display(), nfs.portmap, nfs.nfsd, db.db_port);
     opendeck_mediaserver::start_analysis(scanned.library, scanned.files, Some(link_cache_dir()))?;
     Ok(n)
+}
+
+/// Cues set on the deck in earlier sessions go into the served library, so a
+/// player browsing us sees them on tracks that are not loaded (#65).
+fn saved_cues_into(scanned: &opendeck_mediaserver::Scanned, store: &cuestore::CueStore) {
+    let Ok(mut lib) = scanned.library.write() else { return };
+    let mut n = 0;
+    for (id, path) in &scanned.files {
+        let Some(saved) = store.get(&cuestore::key(path)) else { continue };
+        if let Some(t) = lib.track_mut(*id) { t.cues = cuestore::served(&saved, &t.cues); n += 1; }
+    }
+    if n > 0 { log::info!("media: cues set on the deck for {n} tracks (cues.json)"); }
 }
 
 #[cfg(test)]
@@ -8078,6 +8180,9 @@ pub(crate) mod deck_harness {
             prodj::LinkState::new(4), Arc::new(arc_swap::ArcSwap::from_pointee(Some(grid))),
             Arc::new(AtomicBool::new(false)), rx, Arc::new(surface::Indicators::default()), settings,
         );
+        // Each test deck its own cues.json: tests run side by side.
+        static N: AtomicU64 = AtomicU64::new(0);
+        d.cues = cuestore::CueStore::at(dir.join(format!("cues-{}.json", N.fetch_add(1, Ordering::Relaxed))));
         d.tick();
         d
     }
@@ -8378,6 +8483,140 @@ mod deck_tests {
 
     /// Loading a track never splits it: the split waits until the DJ opens
     /// the stems (here the XDJ's STEMS pad mode), then starts once.
+    /// A WAV at `SR` that opens on a `pickup`-beat clap fill, then a kick
+    /// with a bass note on every beat from there, at `bpm`, first beat at
+    /// `first` s.
+    fn pickup_wav(path: &std::path::Path, bpm: f64, first: f64, pickup: usize, secs: f64) {
+        let n = (SR as f64 * secs) as usize;
+        let mut x = vec![0f32; n];
+        let per = 60.0 / bpm;
+        let mut lcg: u32 = 3;
+        let mut k = 0;
+        while first + (k + 1) as f64 * per < secs {
+            let s = ((first + k as f64 * per) * SR as f64) as usize;
+            for i in 0..(0.3 * SR as f64) as usize {
+                let t = i as f32 / SR as f32;
+                let v = if k < pickup {
+                    lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    0.6 * ((lcg >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * (-t * 30.0).exp()
+                } else {
+                    (std::f32::consts::TAU * (50.0 + 110.0 * (-t * 35.0).exp()) * t).sin() * (-t * 14.0).exp()
+                        + 0.3 * (std::f32::consts::TAU * 1500.0 * t).sin() * (-t * 250.0).exp()
+                };
+                if s + i < n { x[s + i] += 0.4 * v; }
+            }
+            k += 1;
+        }
+        let mut d = Vec::with_capacity(n * 4);
+        for v in x { let v = (v.clamp(-1.0, 1.0) * 30_000.0) as i16; d.extend_from_slice(&v.to_le_bytes()); d.extend_from_slice(&v.to_le_bytes()); }
+        let mut f = Vec::new();
+        f.extend_from_slice(b"RIFF"); f.extend_from_slice(&(36 + d.len() as u32).to_le_bytes()); f.extend_from_slice(b"WAVEfmt ");
+        f.extend_from_slice(&16u32.to_le_bytes()); f.extend_from_slice(&1u16.to_le_bytes()); f.extend_from_slice(&2u16.to_le_bytes());
+        f.extend_from_slice(&SR.to_le_bytes()); f.extend_from_slice(&(SR * 4).to_le_bytes()); f.extend_from_slice(&4u16.to_le_bytes());
+        f.extend_from_slice(&16u16.to_le_bytes()); f.extend_from_slice(b"data"); f.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        f.extend_from_slice(&d);
+        std::fs::write(path, f).unwrap();
+    }
+
+    /// Load `wav` through the loader into deck `d`, the whole stream.
+    fn stream_into(d: &mut DeckApp, wav: &std::path::Path, cache: &std::path::Path) {
+        let prep = Prep { deck_sr: SR, deck_ch: 2, auto_cue: true, auto_cue_level_db: -48.0,
+                          cache_dir: cache.to_path_buf(), link: None, load_gen: Arc::new(AtomicU64::new(0)), gen: 0,
+                          spawn: spawn::threads() };
+        let (tx, rx) = mpsc::channel();
+        DeckApp::prepare_local(prep, wav.to_path_buf(), None, &tx).unwrap();
+        drop(tx);
+        for m in rx {
+            match m {
+                LoadMsg::Ready(p) => d.apply_prepared(p).unwrap(),
+                LoadMsg::Grow(g) => d.apply_grow(g),
+                LoadMsg::Failed(e) => panic!("{e:#}"),
+            }
+        }
+    }
+
+    /// #65: hot cues and memory points set on the deck are back after a
+    /// restart (a new deck loading the same file), in their places, and a
+    /// player browsing us gets them, with the track loaded or not; a deleted
+    /// pad stays deleted; another track gets none of them.  Before, they
+    /// lived only as long as the load.
+    #[test]
+    fn cues_set_on_the_deck_are_back_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, other) = (dir.path().join("t.wav"), dir.path().join("other.wav"));
+        super::stream_load_tests::wav(&wav, SR, 40.0, 0.0);
+        super::stream_load_tests::wav(&other, SR, 40.0, 0.0);
+        let (store, cache) = (dir.path().join("cues.json"), dir.path().join("cache"));
+        let s = DeckApp::samples;
+
+        let mut d = deck(2.0);
+        d.cues = cuestore::CueStore::at(store.clone());
+        stream_into(&mut d, &wav, &cache);
+        for (slot, t) in [(0u8, 4.0), (1, 8.0), (2, 12.5)] {
+            d.smoothed_pos = s(t) as f64;
+            d.send(ControlEvent::HotCueSet { slot });
+        }
+        d.send(ControlEvent::HotCueDelete { slot: 1 });
+        for t in [2.0, 20.0] {
+            d.transport.arrived_at_cue(s(t));
+            d.send(ControlEvent::MemoryCueSet);
+        }
+        let set = (d.hot_cues, d.memory_cues.clone());
+        drop(d);
+
+        let mut d = deck(2.0);
+        d.cues = cuestore::CueStore::at(store.clone());
+        stream_into(&mut d, &wav, &cache);
+        assert_eq!(d.hot_cues, [Some(s(4.0)), None, Some(s(12.5)), None, None, None, None, None], "A and C back, B still deleted");
+        assert_eq!((d.hot_cues, d.memory_cues.clone()), set);
+        assert_eq!(d.memory_cues, vec![s(2.0), s(20.0)], "both memory points");
+        let served = served_cues(&d.hot_cues, &d.memory_cues, &d.cue_looks, SR, 2);
+        let mut ms: Vec<(u8, u32)> = served.iter().map(|c| (c.hot, c.ms)).collect();
+        ms.sort();
+        assert_eq!(ms, vec![(0, 2_000), (0, 20_000), (1, 4_000), (3, 12_500)], "a player browsing us sees them");
+        // Not loaded: the media server serves them from the saved cues.
+        let scanned = opendeck_mediaserver::scan(dir.path(), "TEST").unwrap();
+        super::saved_cues_into(&scanned, &cuestore::CueStore::at(store.clone()));
+        let id = scanned.files.iter().find(|(_, p)| p.ends_with("t.wav")).unwrap().0;
+        let row: Vec<(u8, u32)> = scanned.library.read().unwrap().track(id).unwrap().cues.iter().map(|c| (c.hot, c.ms)).collect();
+        assert_eq!(row, vec![(0, 2_000), (0, 20_000), (1, 4_000), (3, 12_500)], "served for the track unloaded too");
+
+        stream_into(&mut d, &other, &cache);
+        assert_eq!(d.hot_cues, [None; 8], "another track: none of them");
+        assert!(d.memory_cues.is_empty());
+    }
+
+    /// #7: a track that opens on a two-beat fill loads with bar 1 where the
+    /// kick comes in, as the deck counts it (the beat numbers on the screen
+    /// and sent on Link) and as a peer reads the grid from us; a second load
+    /// from the analysis cache gets the same bars.  Before, the file's first
+    /// beat was always beat 1, so every bar line sat two beats early.
+    #[test]
+    fn a_track_with_a_pickup_counts_bar_one_where_the_groove_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("pickup.wav");
+        let (bpm, first) = (124.0, 0.3);
+        pickup_wav(&wav, bpm, first, 2, 40.0);
+        let land = first + 2.0 * 60.0 / bpm;
+        let bar_beat = |d: &DeckApp, t: f64| {
+            let g = d.beat_grid.as_ref().expect("an analysed grid");
+            let per = 60.0 * SR as f64 / g.bpm;
+            let k = ((t * SR as f64 - g.anchor_sample as f64) / per).round() as i64;
+            ((k + g.downbeat_offset as i64).rem_euclid(4) + 1) as u8
+        };
+        let cache = dir.path().join("cache");
+        for pass in ["analysed", "from the cache"] {
+            let mut d = deck(2.0);
+            stream_into(&mut d, &wav, &cache);
+            assert_eq!(bar_beat(&d, land), 1, "{pass}: bar 1 on the first kick");
+            assert_eq!(bar_beat(&d, first), 3, "{pass}: the fill counts in as 3, 4");
+            let g = d.beat_grid.clone().unwrap();
+            let served = opendeck_mediaserver::grid_beats(g.anchor_sample, g.bpm, g.downbeat_offset, SR, (40.0 * SR as f64) as u64);
+            let at_land = served.iter().min_by_key(|b| (b.2 as i64 - (land * 1000.0) as i64).abs()).unwrap();
+            assert_eq!(at_land.0, 1, "{pass}: a peer reading our grid sees bar 1 there too");
+        }
+    }
+
     #[test]
     fn a_split_waits_for_the_stems_to_be_opened() {
         let _decks = stemdclient::TEST_DECKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8845,6 +9084,47 @@ mod deck_tests {
         (start, d.at())
     }
 
+    /// #83: a loop running, every reading of the heard position, taken every
+    /// millisecond across four wraps, stays inside [IN, OUT]: the screen's
+    /// (`heard_pos`), Link's running estimate (`PlayheadEstimate`), and the
+    /// cursor-less-queue figure Link sends while paused and DVS starts from
+    /// (`audio::heard_sample`).  Right after a wrap the cursor is back at IN
+    /// with the loop's tail still queued; a plain subtraction lands before IN.
+    #[test]
+    fn every_heard_position_stays_in_the_loop_across_wraps() {
+        let mut d = deck(30.0);
+        d.send(C::Play);
+        d.run(1.0);
+        let (start, out) = manual_loop(&mut d, 0.5);
+        assert!(looping(&d));
+        let (ls, le) = (d.audio.loop_start.load(Ordering::Relaxed), d.audio.loop_end.load(Ordering::Relaxed));
+        let mut est = prodj::PlayheadEstimate::default();
+        let lp = Some((ls / 2, le / 2));
+        let (mut last, mut worst) = (Instant::now(), [0.0f64; 3]);
+        // Link's estimate runs from PLAY, its average of what is queued
+        // settled; started here it needs a moment first.
+        let (t0, warm) = (Instant::now(), Duration::from_millis(500));
+        while t0.elapsed() < warm + Duration::from_secs(2) {    // four times round
+            std::thread::sleep(Duration::from_millis(1));
+            let raw = d.audio.position.load(Ordering::Relaxed);
+            let fl = d.audio.in_flight.load(Ordering::Relaxed);
+            let step = last.elapsed().as_secs_f64() * SR as f64;
+            last = Instant::now();
+            est.update(raw / 2, fl as f64 / 2.0, lp, step, SR);
+            let sample = audio::heard_sample_in(raw, fl, false, Some((ls, le)));
+            let readings = [d.heard_pos(raw, fl) / 2.0, est.frames, sample as f64 / 2.0];
+            for (i, f) in readings.iter().enumerate() {
+                let s = f / SR as f64;
+                // Outside by how much (s); a frame's rounding allowed.
+                let off = (start - s).max(s - out).max(0.0);
+                if t0.elapsed() > warm { worst[i] = worst[i].max(off); }
+            }
+        }
+        for (i, name) in ["screen", "Link estimate", "heard_sample"].iter().enumerate() {
+            assert!(worst[i] < 0.002, "{name} left the loop {start:.3}..{out:.3} by {:.1} ms", worst[i] * 1000.0);
+        }
+    }
+
     fn stays_inside(d: &mut DeckApp, start: f64, out: f64, secs: f64) {
         let t0 = Instant::now();
         while t0.elapsed().as_secs_f64() < secs {
@@ -8978,10 +9258,7 @@ mod deck_tests {
         d.send(C::SlipToggle);                                // SLIP off
         d.send(C::Reloop);
         assert!(!looping(&d));
-        // Let the audio already in flight play out first: right after a
-        // wrap the heard-position estimate dips below the loop's start for
-        // as long as the ring holds (it ignores the wrap; ~70 ms at 1x).
-        d.run(0.15);
+        d.tick();                                             // read straight away (#83: no wait)
         assert!(d.at() >= start - 0.1 && d.at() <= out + 0.3, "stays in the loop's span {start:.3}..{out:.3}: {:.3}", d.at());
     }
 

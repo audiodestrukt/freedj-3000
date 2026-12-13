@@ -186,8 +186,10 @@ impl DvsRender {
                 // pending jump.
                 let req = self.seek_request.swap(NO_SEEK, Ordering::AcqRel);
                 let p = if req != NO_SEEK { req } else {
-                    crate::audio::heard_sample(self.position.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed),
-                                               self.reading_rev.load(Ordering::Relaxed))
+                    let lp = self.loop_active.load(Ordering::Relaxed).then(|| (
+                        self.loop_start.load(Ordering::Relaxed), self.loop_end.load(Ordering::Relaxed)));
+                    crate::audio::heard_sample_in(self.position.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed),
+                                                  self.reading_rev.load(Ordering::Relaxed), lp)
                 };
                 if self.cur.is_none() { log::info!("dvs: the record drives the deck ({:?})", mode); }
                 else { log::info!("dvs: new buffer under the record: from frame {} (was {:.0})", p / ch as u64, self.cur.unwrap_or(0.0)); }

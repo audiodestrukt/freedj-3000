@@ -1,12 +1,15 @@
 //! The sound card, through cpal: the native platforms' [`AudioOut`].
 //!
-//! On Linux the device stream is owned by a supervisor thread so it can be
-//! rebuilt when ALSA gives up: after an xrun on a direct hw device (a loaded
-//! single-core Pi, an HDMI sink) cpal reports POLLERR from every poll and
-//! never recovers, leaving the deck silent.  The ring consumer lives behind
-//! a lock only the live callback ever takes (uncontended, try_lock, never
-//! blocks the RT path) so the next stream's callback picks it up where the
-//! dead one left off.  Elsewhere the stream is simply kept.
+//! The device stream is owned by a supervisor thread (`keep_alive`) so it
+//! can be rebuilt when it dies: after an xrun on a direct ALSA hw device (a
+//! loaded single-core Pi, an HDMI sink) cpal reports POLLERR from every poll
+//! and never recovers; on iOS, RemoteIO can stop calling back after a route
+//! change or a media-server reset without reporting anything.  So it
+//! rebuilds on an error, on callbacks stopping for 2 s, and when the system
+//! asks (`os::audio_restarts`: iOS route changes, media services reset, an
+//! interruption ended).  The ring consumer lives behind a lock only the live
+//! callback ever takes (uncontended, try_lock, never blocks the RT path) so
+//! the next stream's callback picks it up where the dead one left off.
 //!
 //! **Which device, at what period.**  The default output is whatever the host
 //! hands back, which on the Pi once opened a device that did not route through
@@ -31,7 +34,8 @@ use crate::audio::try_realtime;
 use crate::audio_out::{AudioOut, Format, RenderSource, Running};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
+use std::time::Duration;
 
 /// The chosen output device (the host's default unless one was named), at
 /// its default config.
@@ -141,29 +145,24 @@ impl AudioOut for CpalOut {
     }
 }
 
-/// Linux: the stream lives on a supervisor thread that rebuilds it.
-#[cfg(target_os = "linux")]
+/// The stream lives on its own thread, which keeps it alive (`keep_alive`):
+/// rebuilt when it errors, stalls, or the system asks (iOS route changes).
+/// The stream is made and dropped on that thread, so a `!Send` one is fine.
 fn start_device(device: cpal::Device, config: cpal::StreamConfig, src: RenderSource) -> Result<Running> {
-    let failed = Arc::new(AtomicBool::new(false));
+    let health = Arc::new(Health::default());
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     let stop = Arc::new(AtomicBool::new(false));
     let sd = Arc::clone(&stop);
     std::thread::Builder::new().name("audio-dev".into()).spawn(move || {
-        let stream = match build_stream(&device, &config, &src, &failed) {
+        let stream = match build_stream(&device, &config, &src, &health) {
             Ok(st) => { let _ = tx.send(Ok(())); st }
             Err(e) => { let _ = tx.send(Err(e)); return; }
         };
-        supervise(device, config, src, failed, stream, &sd);
+        keep_alive(|| build_stream(&device, &config, &src, &health), stream, &health,
+                   crate::os::audio_restarts, &sd, Pace::DEVICE);
     }).context("failed to spawn audio-dev thread")?;
     rx.recv().context("audio-dev thread died")??;
     Ok(Running::stop_on_drop(stop))
-}
-
-/// Elsewhere the stream is kept as it is.
-#[cfg(not(target_os = "linux"))]
-fn start_device(device: cpal::Device, config: cpal::StreamConfig, src: RenderSource) -> Result<Running> {
-    let failed = Arc::new(AtomicBool::new(false));
-    Ok(Running::holding(build_stream(&device, &config, &src, &failed)?))
 }
 
 /// No device at start (Linux): keep time at real time, silently (the deck
@@ -188,14 +187,13 @@ impl AudioOut for Waiting {
 
     fn start(self: Box<Self>, src: RenderSource) -> Result<Running> {
         use opendeck_types::time::Instant;
-        use std::time::Duration;
         let stop = Arc::new(AtomicBool::new(false));
         let sd = Arc::clone(&stop);
         let format = src.format();
         let config = stream_config(format);
         let want = self.want;
         std::thread::Builder::new().name("audio-dev".into()).spawn(move || {
-            let failed = Arc::new(AtomicBool::new(false));
+            let health = Arc::new(Health::default());
             let mut fill = src.render();
             let mut buf = vec![0f32; format.sample_rate as usize / 100 * format.channels];
             let t0 = Instant::now();
@@ -204,11 +202,12 @@ impl AudioOut for Waiting {
                 if sd.load(Ordering::Relaxed) { return; }
                 if n % 200 == 0 && n > 0 {
                     if let Some((dev, st)) = open_device(want.as_deref()).ok()
-                        .and_then(|(d, _)| build_stream(&d, &config, &src, &failed).ok().map(|st| (d, st))) {
+                        .and_then(|(d, _)| build_stream(&d, &config, &src, &health).ok().map(|st| (d, st))) {
                         log::info!("audio output appeared ({}): playing to it",
                                    dev.name().unwrap_or_else(|_| "?".into()));
                         drop(fill);
-                        supervise(dev, config, src, failed, st, &sd);
+                        keep_alive(|| build_stream(&dev, &config, &src, &health), st, &health,
+                                   crate::os::audio_restarts, &sd, Pace::DEVICE);
                         return;
                     }
                 }
@@ -288,36 +287,97 @@ fn open_device(want: Option<&str>) -> Result<(cpal::Device, cpal::SupportedStrea
     Ok((device, supported))
 }
 
-/// Keep a device stream alive: when the callback reports a failure (an
-/// xrun storm, a USB card pulled and put back), rebuild it, backing off to
-/// one try every 2 s.  Returns at shutdown.
-#[cfg(target_os = "linux")]
-fn supervise(device: cpal::Device, config: cpal::StreamConfig, src: RenderSource, failed: Arc<AtomicBool>,
-             mut stream: cpal::Stream, sd: &AtomicBool) {
-    use std::time::Duration;
+/// What the live stream's callbacks report to its supervisor.
+#[derive(Default)]
+pub(crate) struct Health {
+    /// The stream reported an error (cpal's error callback).
+    pub failed: AtomicBool,
+    /// Callbacks so far: a count that stops moving is a dead stream that
+    /// never said so (iOS RemoteIO after a route change or a media-server
+    /// reset, an AAudio stream on a disconnected device).
+    pub callbacks: AtomicU64,
+}
+
+/// The supervisor's timings.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+    /// How often it looks.
+    pub tick: Duration,
+    /// No callback for this long is a stall.
+    pub stall: Duration,
+    /// The wait after a failed rebuild, doubling up to `max_wait`.
+    pub first_wait: Duration,
+    pub max_wait: Duration,
+}
+
+impl Pace {
+    pub const DEVICE: Pace = Pace {
+        tick: Duration::from_millis(100), stall: Duration::from_secs(2),
+        first_wait: Duration::from_millis(100), max_wait: Duration::from_secs(2),
+    };
+}
+
+/// Why `keep_alive` rebuilt a stream (for its log line, and the tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rebuild { Error, Stalled, Asked }
+
+/// Keep a device stream alive until `sd` is set: rebuild it with `build`
+/// when its callback reports an error (an xrun storm, a USB card pulled and
+/// put back), when its callbacks stop for `pace.stall` (a stream that died
+/// silently), or when `restarts` moves (the system asking: iOS route
+/// changes, media services reset).  The old stream is dropped before the new
+/// one is built; a failing build is retried, backing off.  A supervisor that
+/// itself slept far past its tick (the app suspended) does not count that
+/// time as a stall.  Returns what it rebuilt, and why.
+pub(crate) fn keep_alive<S>(mut build: impl FnMut() -> Result<S>, stream: S, health: &Health,
+                            restarts: impl Fn() -> u64, sd: &AtomicBool, pace: Pace) -> Vec<Rebuild> {
+    use opendeck_types::time::Instant;
+    let mut stream = Some(stream);
+    let mut done = Vec::new();
+    let mut asked = restarts();
+    let (mut seen, mut moved) = (health.callbacks.load(Ordering::Relaxed), Instant::now());
+    let mut looked = Instant::now();
     while !sd.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(100));
-        if !failed.load(Ordering::Relaxed) { continue; }
-        log::warn!("audio stream failed — rebuilding the device stream");
-        drop(stream);
-        let mut wait = Duration::from_millis(100);
-        stream = loop {
-            match build_stream(&device, &config, &src, &failed) {
+        std::thread::sleep(pace.tick);
+        let now = Instant::now();
+        // Suspended (or descheduled for long): start the stall clock afresh.
+        if now.duration_since(looked) > pace.tick * 5 { moved = now; }
+        looked = now;
+        let n = health.callbacks.load(Ordering::Relaxed);
+        if n != seen { seen = n; moved = now; }
+        let why = if health.failed.load(Ordering::Relaxed) { Rebuild::Error }
+            else if restarts() != asked { Rebuild::Asked }
+            else if now.duration_since(moved) > pace.stall { Rebuild::Stalled }
+            else { continue };
+        log::warn!("audio output: {} — rebuilding the device stream", match why {
+            Rebuild::Error => "the stream failed",
+            Rebuild::Stalled => "no callback for a while (a dead stream)",
+            Rebuild::Asked => "the system changed the audio route",
+        });
+        drop(stream.take());
+        let mut wait = pace.first_wait;
+        let st = loop {
+            asked = restarts();
+            match build() {
                 Ok(st) => break st,
                 Err(e) => {
                     log::warn!("audio stream rebuild failed ({e:#}); retrying in {} ms", wait.as_millis());
                     std::thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_secs(2));
-                    if sd.load(Ordering::Relaxed) { return; }
+                    wait = (wait * 2).min(pace.max_wait);
+                    if sd.load(Ordering::Relaxed) { return done; }
                 }
             }
         };
-        failed.store(false, Ordering::Relaxed);
+        stream = Some(st);
+        health.failed.store(false, Ordering::Relaxed);
+        (seen, moved) = (health.callbacks.load(Ordering::Relaxed), Instant::now());
+        done.push(why);
         log::info!("audio stream rebuilt");
     }
+    done
 }
 
-fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &RenderSource, failed: &Arc<AtomicBool>) -> Result<cpal::Stream> {
+fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &RenderSource, health: &Arc<Health>) -> Result<cpal::Stream> {
     // A fixed period the device cannot take fails the stream outright, and on
     // Linux the supervisor would then rebuild it for ever.  Bring it inside
     // the device's range, or give up on it and take the device's own.
@@ -342,22 +402,29 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
             }
         };
     }
-    let failed = Arc::clone(failed);
+    let (beat, failed) = (Arc::clone(health), Arc::clone(health));
     let mut fill = src.render();
     let mut rt_asked = false;
+    let (channels, rate) = ((config.channels as usize).max(1), config.sample_rate.0);
     let stream = device
         .build_output_stream::<f32, _, _>(
             &config,
-            move |out: &mut [f32], _info| {
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 // The device thread is cpal's; ask for RT priority from inside
                 // it, once (a syscall, no allocation).
                 if !rt_asked { rt_asked = true; try_realtime("cpal output", 30); }
+                beat.callbacks.fetch_add(1, Ordering::Relaxed);
+                // When this buffer is heard: the device's latency, which the
+                // heard position (and so SYNC and Link) must count.
+                let ts = info.timestamp();
+                let to_play = ts.playback.duration_since(&ts.callback).map_or(0.0, |d| d.as_secs_f64());
+                fill.report_latency(to_play, out.len() / channels, rate);
                 fill.fill(out);
             },
             move |err| {
                 // Once per failure: cpal repeats the error on every poll of a
                 // dead ALSA stream, which would flood the log.
-                if !failed.swap(true, Ordering::Relaxed) {
+                if !failed.failed.swap(true, Ordering::Relaxed) {
                     log::error!("audio stream error: {err}");
                 }
             },
@@ -462,5 +529,177 @@ mod device_choice_tests {
         let msg = format!("{e:#}");
         assert!(msg.contains("no-such-interface-xyzzy"), "says what was asked for: {msg}");
         assert!(msg.contains("available:"), "lists what there is: {msg}");
+    }
+}
+
+/// The output's supervisor, with a fake stream: what iOS, macOS, Windows
+/// and Android now get, as Linux had (#78).
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const FAST: Pace = Pace {
+        tick: Duration::from_millis(5), stall: Duration::from_millis(150),
+        first_wait: Duration::from_millis(5), max_wait: Duration::from_millis(40),
+    };
+
+    /// A stream that "calls back" from its own thread while it lives, like a
+    /// device's, unless `mute` (a stream that died without saying so).
+    struct Fake { stop: Arc<AtomicBool>, live: Arc<AtomicUsize> }
+    impl Drop for Fake {
+        fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); self.live.fetch_sub(1, Ordering::SeqCst); }
+    }
+
+    struct Rig {
+        health: Arc<Health>,
+        live: Arc<AtomicUsize>,
+        most_live: Arc<AtomicUsize>,
+        built: Arc<AtomicUsize>,
+        mute: Arc<AtomicBool>,
+        restarts: Arc<AtomicU64>,
+        sd: Arc<AtomicBool>,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            Rig { health: Default::default(), live: Default::default(), most_live: Default::default(), built: Default::default(),
+                  mute: Default::default(), restarts: Default::default(), sd: Default::default() }
+        }
+        fn fake(&self) -> Fake {
+            let n = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_live.fetch_max(n, Ordering::SeqCst);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (st, h, mute) = (Arc::clone(&stop), Arc::clone(&self.health), Arc::clone(&self.mute));
+            std::thread::spawn(move || while !st.load(Ordering::Relaxed) {
+                if !mute.load(Ordering::Relaxed) { h.callbacks.fetch_add(1, Ordering::Relaxed); }
+                std::thread::sleep(Duration::from_millis(2));
+            });
+            Fake { stop, live: Arc::clone(&self.live) }
+        }
+        /// Run the supervisor on its own thread; `fail_builds` rebuilds fail first.
+        fn run(&self, fail_builds: usize) -> std::thread::JoinHandle<Vec<Rebuild>> {
+            let first = self.fake();
+            let me = Rig { health: Arc::clone(&self.health), live: Arc::clone(&self.live), most_live: Arc::clone(&self.most_live),
+                           built: Arc::clone(&self.built), mute: Arc::clone(&self.mute), restarts: Arc::clone(&self.restarts),
+                           sd: Arc::clone(&self.sd) };
+            std::thread::spawn(move || {
+                let tries = AtomicUsize::new(0);
+                let build = || {
+                    if tries.fetch_add(1, Ordering::SeqCst) < fail_builds { anyhow::bail!("device busy") }
+                    me.built.fetch_add(1, Ordering::SeqCst);
+                    me.mute.store(false, Ordering::Relaxed);          // the new stream calls back
+                    Ok(me.fake())
+                };
+                let r = Arc::clone(&me.restarts);
+                keep_alive(build, first, &me.health, move || r.load(Ordering::Relaxed), &me.sd, FAST)
+            })
+        }
+        fn stop(&self, h: std::thread::JoinHandle<Vec<Rebuild>>) -> Vec<Rebuild> {
+            self.sd.store(true, Ordering::Relaxed);
+            h.join().unwrap()
+        }
+    }
+
+    fn wait() { std::thread::sleep(Duration::from_millis(400)); }
+
+    /// A healthy stream is left alone.
+    #[test]
+    fn a_stream_that_keeps_calling_back_is_left_alone() {
+        let r = Rig::new();
+        let h = r.run(0);
+        wait();
+        assert_eq!(r.stop(h), vec![]);
+        assert_eq!(r.live.load(Ordering::SeqCst), 0, "the stream is dropped at shutdown");
+    }
+
+    /// The stream reports an error: rebuilt once, the old one gone first.
+    #[test]
+    fn a_failed_stream_is_rebuilt() {
+        let r = Rig::new();
+        let h = r.run(0);
+        r.health.failed.store(true, Ordering::Relaxed);
+        wait();
+        assert_eq!(r.stop(h), vec![Rebuild::Error]);
+        assert!(!r.health.failed.load(Ordering::Relaxed), "cleared for the next failure");
+        assert_eq!(r.most_live.load(Ordering::SeqCst), 1, "never two streams at once (RemoteIO allows one)");
+    }
+
+    /// iOS: RemoteIO stops calling back after a route change or a media
+    /// server reset and reports nothing; a silent stream is a dead one.
+    #[test]
+    fn a_stream_that_stops_calling_back_is_rebuilt() {
+        let r = Rig::new();
+        let h = r.run(0);
+        std::thread::sleep(Duration::from_millis(50));
+        r.mute.store(true, Ordering::Relaxed);
+        wait();
+        assert_eq!(r.stop(h), vec![Rebuild::Stalled], "rebuilt once, then the new stream calls back");
+    }
+
+    /// The system asks (headphones out, AirPlay on, media services reset):
+    /// rebuilt once per ask.
+    #[test]
+    fn a_route_change_rebuilds_the_stream() {
+        let r = Rig::new();
+        let h = r.run(0);
+        std::thread::sleep(Duration::from_millis(50));
+        r.restarts.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        r.restarts.fetch_add(1, Ordering::Relaxed);
+        wait();
+        assert_eq!(r.stop(h), vec![Rebuild::Asked, Rebuild::Asked]);
+    }
+
+    /// The device isn't ready yet (AirPlay still connecting): keep trying,
+    /// backing off, until it builds.
+    #[test]
+    fn a_rebuild_that_fails_is_retried_until_it_builds() {
+        let r = Rig::new();
+        let h = r.run(3);
+        r.health.failed.store(true, Ordering::Relaxed);
+        wait();
+        assert_eq!(r.stop(h), vec![Rebuild::Error]);
+        assert_eq!(r.built.load(Ordering::SeqCst), 1, "built on the fourth try");
+        assert_eq!(r.live.load(Ordering::SeqCst), 0);
+    }
+
+    /// iOS suspends the whole app in the background, supervisor and stream
+    /// alike: the gap is not a stall, so coming back does not rebuild.
+    #[test]
+    fn a_suspended_app_is_not_a_stalled_stream() {
+        let r = Rig::new();
+        let first = r.fake();
+        let (health, mute, sd, built) = (Arc::clone(&r.health), Arc::clone(&r.mute), Arc::clone(&r.sd), Arc::clone(&r.built));
+        let h = std::thread::spawn(move || {
+            let calls = AtomicUsize::new(0);
+            // The tenth look sleeps through a "suspension" with no callbacks.
+            let restarts = || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 10 {
+                    mute.store(true, Ordering::Relaxed);
+                    std::thread::sleep(FAST.stall * 3);
+                    // The stream wakes a little after the supervisor does.
+                    let m = Arc::clone(&mute);
+                    std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(20)); m.store(false, Ordering::Relaxed); });
+                }
+                0
+            };
+            let build = || { built.fetch_add(1, Ordering::SeqCst); anyhow::bail!("tried to rebuild") };
+            keep_alive(build, first, &health, restarts, &sd, FAST)
+        });
+        std::thread::sleep(FAST.stall * 3 + Duration::from_millis(400));   // through it and after
+        assert_eq!(r.stop(h), vec![]);
+        assert_eq!(r.built.load(Ordering::SeqCst), 0, "no rebuild was even tried");
+    }
+
+    /// Shutdown while the device keeps failing: the supervisor returns.
+    #[test]
+    fn shutdown_ends_the_retries() {
+        let r = Rig::new();
+        let h = r.run(usize::MAX);
+        r.health.failed.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(r.stop(h), vec![], "never built, returned on shutdown");
+        assert_eq!(r.live.load(Ordering::SeqCst), 0);
     }
 }

@@ -5,7 +5,7 @@
 //! Pipeline:
 //!   1. Tempo detection via MiniBPM (6 s analysis window)
 //!   2. Beat phase estimation by maximising onset energy at grid positions
-//!   3. Downbeat detection (bar structure) — TODO
+//!   3. Downbeat: beat 1 where the bass comes in ([`downbeat_phase`])
 
 use std::sync::Arc;
 use opendeck_types::{BeatAnalyzer, BeatGrid};
@@ -99,17 +99,30 @@ impl BeatAnalyzerImpl {
         // Global phase fit across the whole analysed span: the anchor is chosen
         // to maximise onset energy summed over grid positions spanning the
         // track, so it best-fits every beat rather than one 6 s window.
-        let onset = onset_strength(window, sr);
+        let (onset, bass) = onset_strength(window, sr);
         let (bpm, anchor_sample) = fit_grid(&onset, bpm, sr);
 
         // ── Stage 3: downbeat ─────────────────────────────────────────────────
-        // TODO: implement bar-level autocorrelation
+        // Each beat's mean bass (hop h's window is centred at h·HOP + HOP),
+        // from the grid's first beat; beat 1 is where the bass comes in.
+        let hop_period = sr as f64 * 60.0 / bpm / 512.0;
+        let first = anchor_sample as f64 / 512.0 - 1.0;
+        let per_beat: Vec<f64> = (0..).map(|k| first + k as f64 * hop_period)
+            .take_while(|&a| a + hop_period < bass.len() as f64)
+            .map(|a| {
+                let (lo, hi) = (a.max(0.0).round() as usize, (a + hop_period).round() as usize);
+                bass[lo..hi.max(lo + 1)].iter().map(|&b| b as f64).sum::<f64>() / hi.max(lo + 1).saturating_sub(lo) as f64
+            })
+            .collect();
+        let phase = downbeat_phase(&per_beat);
 
         // MiniBPM doesn't return a confidence score; use a fixed value.
         const CONFIDENCE: f32 = 0.8;
         // The grid is in the caller's samples, not the decimated ones.
         let mut grid = BeatGrid::new_constant(anchor_sample as u64 * self.decim as u64, bpm);
         grid.confidence = CONFIDENCE;
+        // beat_in_bar(k) = (k + offset) mod 4 + 1, which is 1 at k = phase.
+        grid.downbeat_offset = ((4 - phase) % 4) as u8;
 
         self.stable = self.seconds_accumulated() >= STABLE_SEC;
         self.grid = Some(Arc::new(grid));
@@ -180,7 +193,10 @@ impl BeatAnalyzer for BeatAnalyzerImpl {
 /// 226-track stick, 50 grids sat half a beat out; with the bands normalised,
 /// 27 (examples/analysis_vs_rekordbox).  The kick's click lands in the mids,
 /// which is why they carry the most weight.
-fn onset_strength(samples: &[f32], sr: f32) -> Vec<f32> {
+///
+/// Also returns each hop's bass level (RMS of the bins up to 200 Hz, the
+/// waveform's bass band), for the downbeat.
+fn onset_strength(samples: &[f32], sr: f32) -> (Vec<f32>, Vec<f32>) {
     use rustfft::{num_complex::Complex, FftPlanner};
 
     const HOP:    usize = 512;
@@ -189,7 +205,7 @@ fn onset_strength(samples: &[f32], sr: f32) -> Vec<f32> {
 
     let n_hops = samples.len().saturating_sub(WINDOW) / HOP;
     if n_hops == 0 {
-        return vec![];
+        return (vec![], vec![]);
     }
 
     let mut planner = FftPlanner::<f32>::new();
@@ -206,6 +222,8 @@ fn onset_strength(samples: &[f32], sr: f32) -> Vec<f32> {
 
     let mut bands    = [vec![0f32; n_hops], vec![0f32; n_hops], vec![0f32; n_hops]];
     let mut prev_mag = vec![0f32; n_bins];
+    let bass_lvl_end = ((200.0 / bin_hz) as usize).clamp(2, n_bins);
+    let mut bass_lvl = vec![0f32; n_hops];
     for h in 0..n_hops {
         let start = h * HOP;
         let mut buf: Vec<Complex<f32>> = samples[start..start + WINDOW]
@@ -218,6 +236,7 @@ fn onset_strength(samples: &[f32], sr: f32) -> Vec<f32> {
         for (band, &(lo, hi)) in bands.iter_mut().zip(&ranges) {
             band[h] = (lo..hi).map(|b| (mag[b] - prev_mag[b]).max(0.0)).sum();
         }
+        bass_lvl[h] = ((1..bass_lvl_end).map(|b| mag[b] * mag[b]).sum::<f32>() / (bass_lvl_end - 1) as f32).sqrt();
         prev_mag = mag;
     }
 
@@ -227,7 +246,7 @@ fn onset_strength(samples: &[f32], sr: f32) -> Vec<f32> {
         if mean <= 0.0 { continue; }
         for (o, x) in onset.iter_mut().zip(band) { *o += w * x / mean; }
     }
-    onset
+    (onset, bass_lvl)
 }
 
 /// Tempo and phase together: the constant grid that collects the most onset
@@ -290,10 +309,88 @@ fn fit_grid(onset: &[f32], bpm0: f32, sr: f32) -> (f64, usize) {
         if sc > best.2 { best = (b, ph, sc); }
         b += 0.001;
     }
+    // Exact: the search moves in 0.001 BPM (8 ppm at 120), from MiniBPM's
+    // estimate, so it never lands on the true tempo, and a grid 10 ppm off
+    // slides the heard beat ~0.6 ms a minute off a synced master.  Instead
+    // find every beat's onset peak to a fraction of a hop and fit a straight
+    // line through them: over two minutes of beats that is a ppm or two.
+    let (mut bpm, mut phase) = (best.0, best.1);
+    for _ in 0..2 {
+        match refine_line(&sm, phase, period0(bpm)) {
+            Some((per, ph)) if (per / period0(bpm) - 1.0).abs() < 5e-4 => { bpm = hop_rate * 60.0 / per; phase = ph; }
+            _ => break,
+        }
+    }
     const REKORDBOX_LEAD_MS: f64 = 6.0;
-    let period = period0(best.0);
-    let phase = (best.1 + REKORDBOX_LEAD_MS / 1000.0 * hop_rate).rem_euclid(period);
-    (best.0, (phase * HOP as f64).round() as usize)
+    let period = period0(bpm);
+    let phase = (phase + REKORDBOX_LEAD_MS / 1000.0 * hop_rate).rem_euclid(period);
+    (bpm, (phase * HOP as f64).round() as usize)
+}
+
+/// The straight line through the beats' onset peaks: each beat's peak in
+/// `sm` near where the grid (`phase` + k × `period`, in hops) puts it, to a
+/// fraction of a hop (a parabola through the peak and its neighbours);
+/// the weak ones (a break, a quiet intro) left out, then any more than a
+/// hop off the first line.  Returns (period, phase) in hops, or None with
+/// too few beats to trust.
+fn refine_line(sm: &[f32], phase: f64, period: f64) -> Option<(f64, f64)> {
+    let mut pts: Vec<(f64, f64, f64)> = Vec::new();   // (beat, peak position, weight)
+    let mut k = 0usize;
+    loop {
+        let pred = phase + k as f64 * period;
+        if pred + 3.0 >= sm.len() as f64 { break; }
+        if pred >= 3.0 {
+            let lo = (pred - 2.0).round() as usize;
+            let hi = (pred + 2.0).round() as usize;
+            let (mut bi, mut bv) = (lo, f32::MIN);
+            for i in lo..=hi { if sm[i] > bv { bv = sm[i]; bi = i; } }
+            if bi > lo && bi < hi {
+                let (y0, y1, y2) = (sm[bi - 1], sm[bi], sm[bi + 1]);
+                let den = y0 - 2.0 * y1 + y2;
+                let off = if den < 0.0 { (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5) } else { 0.0 };
+                pts.push((k as f64, bi as f64 + off as f64, bv as f64));
+            }
+        }
+        k += 1;
+    }
+    if pts.len() < 16 { return None; }
+    let mut w: Vec<f64> = pts.iter().map(|p| p.2).collect();
+    w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let floor = 0.5 * w[w.len() / 2];
+    pts.retain(|p| p.2 >= floor);
+    let fit = |pts: &[(f64, f64, f64)]| -> Option<(f64, f64)> {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(x, y, wt) in pts { sw += wt; sx += wt * x; sy += wt * y; sxx += wt * x * x; sxy += wt * x * y; }
+        let d = sw * sxx - sx * sx;
+        if pts.len() < 16 || d.abs() < 1e-9 { return None; }
+        let b = (sw * sxy - sx * sy) / d;
+        Some((b, (sy - b * sx) / sw))
+    };
+    let (b, a) = fit(&pts)?;
+    pts.retain(|&(x, y, _)| (y - (a + b * x)).abs() < 1.0);
+    fit(&pts)
+}
+
+/// Bass entry, as a share of the track's median per-beat bass, that marks
+/// beat 1.  Measured on 31 rekordbox-analysed tracks (examples/
+/// downbeat_vs_rekordbox): 0.5–0.8 all agree with rekordbox's beat 1 on
+/// 26–27; counting from the file's first beat, 25; a section-change vote over
+/// the waveform (the phrase detector's), 20.
+const BASS_ENTRY: f64 = 0.6;
+
+/// Which beat starts a bar (0–3, counting from the grid's first beat), from
+/// each beat's bass level: dance music brings its kick and bass in on a
+/// downbeat, so the first beat whose bass reaches `BASS_ENTRY` × the track's
+/// median is beat 1.  A track that opens on a two-beat pickup (a fill, a
+/// vocal) gets its bars from where the groove lands, not from the file's
+/// first beat.  0 (the file's first beat) without bass to go by.
+pub fn downbeat_phase(bass_per_beat: &[f64]) -> usize {
+    if bass_per_beat.len() < 8 { return 0; }
+    let mut v = bass_per_beat.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = v[v.len() / 2];
+    if med <= 0.0 { return 0; }
+    bass_per_beat.iter().position(|&b| b >= BASS_ENTRY * med).unwrap_or(0) % 4
 }
 
 #[cfg(test)]
@@ -305,8 +402,10 @@ mod tests {
     /// `secs` of a four-on-the-floor loop at `bpm`, first kick at `first` s:
     /// a kick (pitch-dropping sine + click) on every beat and, with
     /// `hats`, a loud open hat (decaying noise) on every off-beat.
-    fn groove(bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> {
-        let n = (secs * SR as f64) as usize;
+    fn groove(bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> { groove_at(SR, bpm, first, secs, hats) }
+
+    fn groove_at(sr: u32, bpm: f64, first: f64, secs: f64, hats: f32) -> Vec<f32> {
+        let n = (secs * sr as f64) as usize;
         let mut x = vec![0f32; n];
         let per = 60.0 / bpm;
         let mut lcg: u32 = 7;
@@ -314,24 +413,24 @@ mod tests {
         loop {
             let t0 = first + k as f64 * per;
             if t0 + per >= secs { break; }
-            let s = (t0 * SR as f64).round() as usize;
-            for i in 0..(0.25 * SR as f64) as usize {
-                let t = i as f32 / SR as f32;
+            let s = (t0 * sr as f64).round() as usize;
+            for i in 0..(0.25 * sr as f64) as usize {
+                let t = i as f32 / sr as f32;
                 // Body: a pitch-dropping sine.  Knock: a short 1.5 kHz burst,
                 // where a real kick's click sits (not a broadband spike).
                 let v = (2.0 * std::f32::consts::PI * (50.0 + 110.0 * (-t * 35.0).exp()) * t).sin() * (-t * 14.0).exp()
                       + 0.5 * (2.0 * std::f32::consts::PI * 1500.0 * t).sin() * (-t * 250.0).exp();
                 if s + i < n { x[s + i] += v; }
             }
-            let h = ((t0 + per / 2.0) * SR as f64).round() as usize;
+            let h = ((t0 + per / 2.0) * sr as f64).round() as usize;
             // Open hat: high-passed noise (first difference), ringing ~0.2 s.
             let mut prev = 0f32;
-            for i in 0..(0.2 * SR as f64) as usize {
+            for i in 0..(0.2 * sr as f64) as usize {
                 lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = (lcg >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
                 let hp = noise - prev;
                 prev = noise;
-                if h + i < n { x[h + i] += hats * hp * (-(i as f32) / SR as f32 * 15.0).exp(); }
+                if h + i < n { x[h + i] += hats * hp * (-(i as f32) / sr as f32 * 15.0).exp(); }
             }
             k += 1;
         }
@@ -358,6 +457,27 @@ mod tests {
             // MiniBPM alone was up to ~0.3 off; the grid fit pins it.
             assert!((g.bpm - bpm).abs() < 0.02, "{bpm}: got {}", g.bpm);
             assert!(phase_err_ms(&g, 0.25) < 15.0, "{bpm}: phase {} ms off", phase_err_ms(&g, 0.25));
+        }
+    }
+
+    /// The tempo to a few parts per million, not a thousandth of a BPM:
+    /// SYNC lines the grid up with the master, so a grid 11 ppm fast (the
+    /// old search's 0.001 BPM steps: 120.001337 for an exact 120 at 48 kHz)
+    /// slid the heard beat 0.7 ms a minute off a synced master
+    /// (tools/deckbench/drift.py).  Round and fractional tempos, both rates,
+    /// with off-beat hats.
+    #[test]
+    fn the_tempo_is_exact_to_a_few_ppm() {
+        for (sr, bpm, hats) in [(44_100, 120.0, 0.0), (48_000, 120.0, 0.0), (48_000, 124.0, 1.0),
+                                (44_100, 127.5, 1.0), (48_000, 123.37, 0.5), (44_100, 96.0, 0.0)] {
+            let pcm = groove_at(sr, bpm, 0.2, 90.0, hats);
+            let mut a = BeatAnalyzerImpl::new(sr);
+            a.push(&pcm, sr);
+            let g = a.beat_grid().expect("a grid");
+            let ppm = (g.bpm / bpm - 1.0) * 1e6;
+            // Measured: -3.05 ppm worst (120 at 44.1 kHz, the onset hop's
+            // ~11 ms limiting each peak), the rest under 1; was -16.7.
+            assert!(ppm.abs() < 4.0, "{bpm} BPM at {sr} Hz: {:.6} ({ppm:+.1} ppm, {:+.2} ms/min)", g.bpm, ppm * 0.06);
         }
     }
 
@@ -405,6 +525,64 @@ mod tests {
         let d = (g96.anchor_sample as f64 / (2 * SR) as f64 * 1000.0 - g48.anchor_sample as f64 / SR as f64 * 1000.0).rem_euclid(per);
         assert!((g96.bpm - g48.bpm).abs() < 0.01, "{} vs {}", g96.bpm, g48.bpm);
         assert!(d.min(per - d) < 0.5, "grids {:.2} ms apart", d.min(per - d));
+    }
+
+    /// The beat-in-bar a grid gives the beat at `t` seconds (1–4).
+    fn beat_in_bar(g: &BeatGrid, t: f64) -> u8 {
+        let per = 60.0 * SR as f64 / g.bpm;
+        let k = ((t * SR as f64 - g.anchor_sample as f64) / per).round() as i64;
+        ((k + g.downbeat_offset as i64).rem_euclid(4) + 1) as u8
+    }
+
+    /// `pickup` beats of a snare-like clap alone (no kick, no bass), then the
+    /// groove from there: a track that opens on a fill or a vocal pickup.
+    fn with_pickup(bpm: f64, first: f64, pickup: usize, secs: f64) -> Vec<f32> {
+        let per = 60.0 / bpm;
+        let mut x = groove(bpm, first + pickup as f64 * per, secs, 0.5);
+        let mut lcg: u32 = 11;
+        for k in 0..pickup {
+            let s = ((first + k as f64 * per) * SR as f64).round() as usize;
+            for i in 0..(0.12 * SR as f64) as usize {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = ((lcg >> 9) as f32 / (1u32 << 23) as f32 - 0.5)
+                      * (-(i as f32) / SR as f32 * 30.0).exp()
+                      + 0.4 * (2.0 * std::f32::consts::PI * 900.0 * i as f32 / SR as f32).sin() * (-(i as f32) / SR as f32 * 40.0).exp();
+                for c in 0..2 { if let Some(o) = x.get_mut((s + i) * 2 + c) { *o += 0.5 * v; } }
+            }
+        }
+        x
+    }
+
+    /// Beat 1 is where the kick and bass come in (#7).  A loop that starts on
+    /// its kick counts from the first beat, as before; a track that opens on
+    /// a pickup of one to three beats has its bars start where the groove
+    /// lands, not on the file's first beat.  Before, the first beat was always
+    /// beat 1, so a two-beat pickup put every bar line two beats out (6 of 31
+    /// rekordbox-analysed tracks open that way).
+    #[test]
+    fn beat_one_is_where_the_bass_comes_in() {
+        for bpm in [122.0, 128.0] {
+            let per = 60.0 / bpm;
+            let g = analyse(&groove(bpm, 0.25, 40.0, 0.5));
+            assert_eq!(beat_in_bar(&g, 0.25), 1, "{bpm}: a loop from its first kick");
+            assert_eq!(beat_in_bar(&g, 0.25 + 4.0 * per), 1);
+            for pickup in [1usize, 2, 3] {
+                let g = analyse(&with_pickup(bpm, 0.25, pickup, 40.0));
+                let land = 0.25 + pickup as f64 * per;
+                assert_eq!(beat_in_bar(&g, land), 1, "{bpm}, {pickup}-beat pickup: bar 1 where the kick lands");
+                assert_eq!(beat_in_bar(&g, 0.25), (5 - pickup) as u8, "{bpm}, {pickup}-beat pickup: the pickup counts in");
+                assert!(phase_err_ms(&g, 0.25) < 15.0, "the grid itself stays on the beat");
+            }
+        }
+    }
+
+    #[test]
+    fn downbeat_phase_without_bass_is_the_first_beat() {
+        assert_eq!(downbeat_phase(&[0.0; 32]), 0);
+        assert_eq!(downbeat_phase(&[1.0; 4]), 0);
+        let mut v = vec![0.0; 6];
+        v.extend([5.0; 40]);
+        assert_eq!(downbeat_phase(&v), 2);
     }
 
     /// Under the warm-up (5 s) there is no grid yet; the deck shows none.

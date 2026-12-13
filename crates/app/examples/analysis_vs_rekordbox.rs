@@ -7,8 +7,8 @@
 //!
 //! Per track: rekordbox BPM vs ours (exact / close / half-double / wrong),
 //! and the grid's phase error in ms at the first beat, ~60 s and ~120 s in
-//! (a BPM a hair off shows up as drift).  Downbeats are not compared: the
-//! analyzer does not detect them yet.
+//! (a BPM a hair off shows up as drift), and whether our beat 1 is
+//! rekordbox's (the beat-in-bar each gives the rekordbox beat near 60 s).
 
 use opendeck_analysis::BeatAnalyzerImpl;
 use opendeck_decode::symphonia_decoder::SymphoniaDecoder;
@@ -26,6 +26,8 @@ struct Row {
     verdict: &'static str,
     /// Phase error (ms) at rekordbox beats near 0 s, 60 s, 120 s.
     phase: [Option<f64>; 3],
+    /// Our beat-in-bar for rekordbox's beat near 60 s equals rekordbox's.
+    bar_ok: Option<bool>,
     note: String,
 }
 
@@ -53,7 +55,7 @@ fn decode(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
 fn one(root: &Path, t: &RbTrack) -> Row {
     let ext = Path::new(&t.rel_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut row = Row { title: format!("{} - {}", t.artist, t.title), ext, rb_bpm: t.bpm as f64, our_bpm: None,
-                        verdict: "?", phase: [None; 3], note: String::new() };
+                        verdict: "?", phase: [None; 3], bar_ok: None, note: String::new() };
     let Some(anlz) = t.analyze_on(root) else { row.note = "no ANLZ".into(); return row };
     let rb = match read_anlz(&anlz) { Ok(a) => a, Err(e) => { row.note = format!("ANLZ: {e:#}"); return row } };
     if rb.beats.len() < 8 { row.note = "rekordbox grid empty".into(); return row; }
@@ -88,6 +90,10 @@ fn one(root: &Path, t: &RbTrack) -> Row {
             let tb = b.time_ms as f64;
             let n = ((tb - anchor_ms) / period_ms).round();
             row.phase[k] = Some(anchor_ms + n * period_ms - tb);
+            if k == 1 && row.phase[k].is_some_and(|e| e.abs() < period_ms / 4.0) {
+                let ours_bib = ((n as i64 + g.downbeat_offset as i64).rem_euclid(4) + 1) as u8;
+                row.bar_ok = Some(ours_bib == b.beat_in_bar);
+            }
         }
     }
     row
@@ -134,12 +140,18 @@ fn main() -> anyhow::Result<()> {
         println!("  phase {:<10} n={:<4} median {:>5.1} ms  p90 {:>6.1} ms  ≤10 ms {:>3}  ≤30 ms {:>3}",
                  label, e.len(), e[e.len() / 2], e[e.len() * 9 / 10], within(10.0), within(30.0));
     }
+    let bars: Vec<bool> = rows.iter().filter_map(|(_, r)| r.bar_ok).collect();
+    if !bars.is_empty() {
+        println!("  beat 1      n={:<4} same as rekordbox {} ({:.0}%)", bars.len(), bars.iter().filter(|b| **b).count(),
+                 100.0 * bars.iter().filter(|b| **b).count() as f64 / bars.len() as f64);
+    }
     if let Some(p) = csv {
-        let mut s = String::from("title,ext,rb_bpm,our_bpm,verdict,phase0_ms,phase60_ms,phase120_ms,note\n");
+        let mut s = String::from("title,ext,rb_bpm,our_bpm,verdict,phase0_ms,phase60_ms,phase120_ms,bar_ok,note\n");
         for (_, r) in &rows {
             let f = |x: Option<f64>| x.map(|v| format!("{v:.1}")).unwrap_or_default();
-            s += &format!("\"{}\",{},{:.2},{},{},{},{},{},\"{}\"\n", r.title.replace('"', "'"), r.ext, r.rb_bpm,
-                          f(r.our_bpm), r.verdict, f(r.phase[0]), f(r.phase[1]), f(r.phase[2]), r.note);
+            s += &format!("\"{}\",{},{:.2},{},{},{},{},{},{},\"{}\"\n", r.title.replace('"', "'"), r.ext, r.rb_bpm,
+                          f(r.our_bpm), r.verdict, f(r.phase[0]), f(r.phase[1]), f(r.phase[2]),
+                          r.bar_ok.map(|b| b.to_string()).unwrap_or_default(), r.note);
         }
         std::fs::write(&p, s)?;
         println!("wrote {p}");
