@@ -59,8 +59,11 @@ view that has 2 equal height waveforms with overview", chosen by a flag.
   deck's header is lit, its playhead white, the other's grey. A tap on the
   other half sends `UiEvent::FlipOther` (`Flip::Other`: the layer shown).
   The view is the playback screen's only: with a touch panel open (its key
-  row needs the field), on a list screen, or on a handheld's panel, the
-  screen is the unit's.
+  row needs the field) or on a list screen, the screen is the unit's. On a
+  handheld's taller panel (`OPENDECK_BARE_SCREEN`, the R36 Ultra's 720x720)
+  the two halves take the panel under the screen too, in place of the
+  other deck's panel: more than twice the height each (seen in the arm64
+  R36 container, SDL renderer).
 
 Controls are unchanged: one-deck controllers (wired to A) follow the front
 layer, a two-deck controller's B side drives B.

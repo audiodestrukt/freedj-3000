@@ -4562,7 +4562,7 @@ impl DeckApp {
                         else if self.split_wanted() { self.peer_deck.take() }
                         else { self.peer_deck = None; None };
         // This layer as its own half of the two-waveform view shows it.
-        let own_peer = self.layer_letter.filter(|_| peer_deck.is_some() && !self.handheld_panel && self.split_wanted()).map(|me| (me, self.as_peer(me)));
+        let own_peer = self.layer_letter.filter(|_| peer_deck.is_some() && self.split_wanted()).map(|me| (me, self.as_peer(me)));
         let _t_snap = Instant::now();
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
@@ -4664,12 +4664,15 @@ impl DeckApp {
         // A multi-layer deck's two-waveform view (--flip-view waveforms):
         // the playback screen only, and not while a touch panel needs the
         // field (it is the unit's screen then, the other deck in its strip).
-        let split = (!panel_open && !self.handheld_panel && matches!(self.screen_mode, ScreenMode::Playback | ScreenMode::Perform))
+        // A handheld's taller panel: the rect under the screen.  The two
+        // halves take it when they are shown, else the other deck's panel.
+        let below = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_split(win)).flatten().map(|(_, below)| below);
+        let split = (!panel_open && matches!(self.screen_mode, ScreenMode::Playback | ScreenMode::Perform))
             .then_some(()).and(lay3k.as_mut()).zip(peer_deck.as_ref()).zip(own_peer);
         let split_other = match split {
             Some(((l, other), (me, own))) => {
                 let on_top = other.badge.chars().next().is_none_or(|o| me < o);
-                cdj3000::split_layout(l, on_top, own, other.clone());
+                cdj3000::split_layout(l, on_top, own, other.clone(), below.map(|b| b.max.y));
                 l.split.as_ref().map(|sp| sp.other)
             }
             None => None,
@@ -4693,7 +4696,7 @@ impl DeckApp {
         };
         // A handheld's taller panel: under the screen, the other deck, drawn
         // by the same waveform code as this one, over the same span of time.
-        let handheld = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_split(win)).flatten().map(|(_, below)| below);
+        let handheld = below.filter(|_| split_other.is_none());
         self.handheld_panel = handheld.is_some();
         let peer_layout = handheld.map(cdj3000::peer_panel_layout);
         let main_secs = Self::cols_for(self.settings.skin, self.zoom_level) * opendeck_analysis::waveform::HOP_SIZE as f32 / self.audio.sample_rate.max(1) as f32;
@@ -4756,7 +4759,7 @@ impl DeckApp {
         let face_ref = face.as_ref();
         let phone_ref = phone_layout.as_ref();
         let chrome = &mut self.chrome;
-        self.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(cdj3000::KEEP_BELOW), handheld));
+        self.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(cdj3000::KEEP_BELOW), below));
         let mut output = self.egui_ctx.run(raw, |ctx| match &lay3k {
             Some(l) => {
                 cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch);

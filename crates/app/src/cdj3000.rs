@@ -345,10 +345,12 @@ pub fn layout(screen: Rect, panel_open: bool) -> Layout {
 /// mirrored about the middle.  The top one reads header, overview,
 /// waveform down; the bottom one waveform, overview, header, so the two
 /// waveforms meet in the middle, where the eye matches their beats.
-pub fn split_panels(l: &Layout) -> (PeerPanel, PeerPanel) {
+/// `bottom`: on a handheld's taller panel, down to there instead (the
+/// panel under the screen joins the two halves).
+pub fn split_panels(l: &Layout, bottom: Option<f32>) -> (PeerPanel, PeerPanel) {
     let u = l.screen.height() / ASPECT.y;
     let (x0, x1) = (l.screen.min.x, l.screen.max.x);
-    let (y0, y1) = (l.field.min.y, l.ruler.max.y);
+    let (y0, y1) = (l.field.min.y, bottom.unwrap_or(l.ruler.max.y));
     let (gap, mid, hh, oh, mx) = (4.0 * u, 6.0 * u, 34.0 * u, 40.0 * u, 8.0 * u);
     let half = (y1 - y0 - mid) / 2.0;
     let rect = |a: f32, b: f32| Rect::from_min_max(Pos2::new(x0, a), Pos2::new(x1, b));
@@ -373,9 +375,9 @@ pub fn split_panels(l: &Layout) -> (PeerPanel, PeerPanel) {
 /// (ticks, cues, loop, playhead, ZOOM) go to `own`'s waveform, its needle
 /// search to `own`'s overview.  The ticks sit inside the waveform's top and
 /// bottom edges: there are no tick rows around a half.
-pub fn split_layout(l: &mut Layout, own_on_top: bool, own_deck: crate::snapshot::PeerDeck, other_deck: crate::snapshot::PeerDeck) {
+pub fn split_layout(l: &mut Layout, own_on_top: bool, own_deck: crate::snapshot::PeerDeck, other_deck: crate::snapshot::PeerDeck, below: Option<f32>) {
     let u = l.screen.height() / ASPECT.y;
-    let (top, bottom) = split_panels(l);
+    let (top, bottom) = split_panels(l, below);
     let (own, other) = if own_on_top { (top, bottom) } else { (bottom, top) };
     let w = own.wave;
     l.field = w;
@@ -3398,7 +3400,7 @@ mod split_tests {
     #[test]
     fn two_equal_waveforms_with_their_overviews_mirrored() {
         let l = layout(screen(), false);
-        let (top, bot) = split_panels(&l);
+        let (top, bot) = split_panels(&l, None);
         assert!((top.area.height() - bot.area.height()).abs() < 0.01);
         assert!((top.wave.height() - bot.wave.height()).abs() < 0.01, "{} vs {}", top.wave.height(), bot.wave.height());
         assert!((top.overview.height() - bot.overview.height()).abs() < 0.01);
@@ -3412,14 +3414,28 @@ mod split_tests {
         }
     }
 
+    /// On a square handheld the panel under the screen joins the halves:
+    /// still equal and mirrored, down to the panel's bottom.
+    #[test]
+    fn on_a_square_handheld_the_halves_take_the_panel_too() {
+        let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 720.0));
+        let (s, below) = handheld_split(win).expect("square splits");
+        let l = layout(s, false);
+        let (top, bot) = split_panels(&l, Some(below.max.y));
+        assert!((top.wave.height() - bot.wave.height()).abs() < 0.01);
+        assert!((bot.header.max.y - 720.0).abs() < 0.01, "down to the bottom");
+        let (t16, _) = split_panels(&l, None);
+        assert!(top.wave.height() > 2.0 * t16.wave.height(), "{} vs {}", top.wave.height(), t16.wave.height());
+    }
+
     /// The deck in front draws its ticks, cues, loop and playhead in its
     /// own half, top or bottom, and its needle search is its own overview.
     #[test]
     fn the_deck_in_front_keeps_its_marks_in_its_own_half() {
-        let (top, bot) = split_panels(&layout(screen(), false));
+        let (top, bot) = split_panels(&layout(screen(), false), None);
         for on_top in [true, false] {
             let mut l = layout(screen(), false);
-            split_layout(&mut l, on_top, deck("A"), deck("B"));
+            split_layout(&mut l, on_top, deck("A"), deck("B"), None);
             let sp = l.split.as_ref().expect("split");
             assert_eq!((sp.own, sp.other), if on_top { (top, bot) } else { (bot, top) });
             assert_eq!((l.wave, l.field, l.overview), (sp.own.wave, sp.own.wave, sp.own.overview));
@@ -3435,7 +3451,7 @@ mod split_tests {
     /// waveforms, both overviews) and covers the rest of the screen.
     #[test]
     fn the_ground_leaves_both_decks_to_the_renderer() {
-        let (top, bot) = split_panels(&layout(screen(), false));
+        let (top, bot) = split_panels(&layout(screen(), false), None);
         let holes = [top.wave, top.overview, bot.wave, bot.overview];
         let ground = cover_holes(screen(), holes.to_vec());
         for h in holes {
@@ -3476,7 +3492,7 @@ mod split_tests {
         let snap = DeckSnapshot::test(&tags);
         for on_top in [true, false] {
             let mut l = layout(screen(), false);
-            split_layout(&mut l, on_top, deck("A"), deck("B"));
+            split_layout(&mut l, on_top, deck("A"), deck("B"), None);
             let other = l.split.as_ref().unwrap().other;
             for at in [other.wave.center(), other.overview.center(), other.header.center()] {
                 let ev = click(&snap, &l, at);
