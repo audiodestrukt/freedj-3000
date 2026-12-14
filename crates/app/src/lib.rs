@@ -4635,7 +4635,7 @@ impl DeckApp {
         let cdj_face = cdj.then(|| {
             if cdjface::bare_screen() {
                 // A handheld's taller panel: the screen on top, readouts below.
-                (cdj3000::handheld_split(win).map_or_else(|| fit_contain(cdjface::SCREEN_ASPECT, win), |(s, _)| s), None)
+                (cdj3000::handheld_layout(win).map_or_else(|| fit_contain(cdjface::SCREEN_ASPECT, win), |(s, _)| s), None)
             } else if chrome {
                 let b = if cfg!(any(target_os = "ios", target_os = "android")) { win } else { fit_contain(cdjface::DECK_ASPECT, win) };
                 let (s, f) = cdjface::deck_layout(b);
@@ -4666,7 +4666,7 @@ impl DeckApp {
         // field (it is the unit's screen then, the other deck in its strip).
         // A handheld's taller panel: the rect under the screen.  The two
         // halves take it when they are shown, else the other deck's panel.
-        let below = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_split(win)).flatten().map(|(_, below)| below);
+        let below = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_layout(win)).flatten().map(|(_, below)| below);
         let split = (!panel_open && matches!(self.screen_mode, ScreenMode::Playback | ScreenMode::Perform))
             .then_some(()).and(lay3k.as_mut()).zip(peer_deck.as_ref()).zip(own_peer);
         let split_other = match split {

@@ -506,6 +506,17 @@ pub fn handheld_split(win: Rect) -> Option<(Rect, Rect)> {
     })
 }
 
+/// [`handheld_split`] when the panel under the screen is wanted:
+/// `OPENDECK_HANDHELD_PANEL=0` keeps a handheld to the CDJ-3000 screen alone,
+/// centred in its panel as on a 16:9 one (no other deck below).
+pub fn handheld_layout(win: Rect) -> Option<(Rect, Rect)> {
+    handheld_layout_if(win, std::env::var("OPENDECK_HANDHELD_PANEL").as_deref() != Ok("0"))
+}
+
+pub fn handheld_layout_if(win: Rect, panel: bool) -> Option<(Rect, Rect)> {
+    panel.then(|| handheld_split(win)).flatten()
+}
+
 /// egui temp data: the rect under a handheld's screen (`Option<Rect>`),
 /// which the letterbox ground must leave to the other deck's waveform.
 pub const KEEP_BELOW: &str = "cdj3000_keep_below";
@@ -3693,6 +3704,15 @@ mod three_band_preview_tests {
 #[cfg(test)]
 mod handheld_tests {
     use super::*;
+
+    /// OPENDECK_HANDHELD_PANEL=0: the square R36 Ultra shows the CDJ-3000
+    /// screen alone (letterboxed by the caller), nothing under it.
+    #[test]
+    fn the_panel_under_a_handhelds_screen_can_be_turned_off() {
+        let sq = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 720.0));
+        assert!(handheld_layout_if(sq, true).is_some(), "on by default: the other deck below");
+        assert_eq!(handheld_layout_if(sq, false), None, "off: just the screen");
+    }
 
     /// A handheld's panels: the whole 16:9 screen across the top at the
     /// panel's width, readouts in the rest; a 16:9 window has no split.

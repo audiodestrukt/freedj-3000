@@ -152,11 +152,12 @@ run() {
   if "$BIN/opendeck" --version >/dev/null 2>&1; then "$BIN/opendeck" "$@"
   else "$BIN/lib/ld-linux-aarch64.so.1" --library-path "$BIN/lib:$BIN/lib/sdl" "$BIN/opendeck" "$@"; fi
 }
-# Two decks, the first two tracks in the music folder on them (TAB/L3 flips).
+# Two decks, the first two tracks in the music folder on them (L1 flips);
+# OPENDECK_DECKS=1 in settings.env for one deck.
 args=()
 mapfile -t found < <(find "$OPENDECK_MUSIC" -maxdepth 2 -type f \( -iname '*.mp3' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.aif*' \) 2>/dev/null | sort | head -2)
 [ ${#found[@]} -ge 1 ] && args+=("${found[0]}")
-[ ${#found[@]} -ge 2 ] && args+=(--deck-b "${found[1]}")
+[ ${#found[@]} -ge 2 ] && [ "${OPENDECK_DECKS:-2}" != 1 ] && args+=(--deck-b "${found[1]}")
 echo "-- tracks: ${args[*]}" >> diag.txt
 : > log.txt
 ok=0
