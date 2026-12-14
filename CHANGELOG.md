@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-14
+
+A synced deck is heard on the master's beat: the sound card's hidden queue is counted, and on Wi-Fi the master's beats are timed by the earliest packets.
+
 ### Fixed
 - **A synced deck on Linux is heard on the beat, not ~60-85 ms late.** cpal fills the whole ALSA buffer each callback, so everything already in it (73 ms of the default 100 ms) plays before what it writes; PipeWire's ALSA plugin reports none of that (0.0 ms, every callback), so the deck never counted it. The deck now takes the queue as the larger of what the device reports and the buffer less this callback's frames. Measured through PipeWire over 3 minutes: from +56..+69 ms late to within the bench's calibration (−8 to −15 ms, which reads early by paplay's own delay), drift under 0.12 ms/min, wobble ±0.3 ms. `OPENDECK_OUTPUT_LATENCY_MS` is no longer needed for that; it stays for outboard delay (Bluetooth, a converter).
 - **SYNC on Wi-Fi times the master's beats by the earliest packets, not each one as it lands.** Packets are only ever late, and on Wi-Fi late by jitter and up to a beacon interval (~102 ms) in power save; SYNC locked to each arrival, so the deck played a mean ~75 ms late and wobbled ±10 ms. The master's beats are evenly spaced, so the earliest of the last 64 arrivals, carried forward, places the latest beat; SYNC measures the phase there. Through the Wi-Fi test model (`drift.py --only wifi`) the deck went from ~97 ms late to ~38 ms, wobbling ±7.6 ms (was ±10.4). Not all the way: a beacon interval that nearly divides the beat leaves a slowly moving part of the wait that no timing can see. Wired, nothing changes.
