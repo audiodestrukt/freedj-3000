@@ -64,6 +64,14 @@ CONFIGS = {
     # deck's accounting, not the phase loop.  Judged against its own beats.
     "r36-fixed": dict(rate=48000, sync=False, env={"OPENDECK_STRETCH": "wsola", "OPENDECK_SAMPLE_RATE": "48000"}),
     "fixed":    dict(rate=44100, sync=False, env={}),
+    # Link heard as a tablet on Wi-Fi hears it: 20 ms late, up to 40 ms of
+    # jitter, and in bursts on the ~102 ms beacon interval (its radio dozes
+    # between beacons). OpenDeck on its own loopback address so the delay
+    # applies (prodj::LinkNet). Run it long: --secs 600.
+    "wifi":     dict(rate=44100, addr="127.0.0.11", env={"OPENDECK_LINK_LATENCY_MS": "20",
+                     "OPENDECK_LINK_JITTER_MS": "40", "OPENDECK_LINK_BURST_MS": "102"}),
+    "wifi-r36": dict(rate=48000, addr="127.0.0.11", env={"OPENDECK_STRETCH": "wsola", "OPENDECK_SAMPLE_RATE": "48000",
+                     "OPENDECK_LINK_LATENCY_MS": "20", "OPENDECK_LINK_JITTER_MS": "40", "OPENDECK_LINK_BURST_MS": "102"}),
 }
 
 
@@ -171,6 +179,9 @@ class Drift:
             env.update(XDG_DATA_HOME=str(out / "xdg"), XDG_CONFIG_HOME=str(out / "xdg"), OPENDECK_LINK_IFACE="lo",
                        OPENDECK_STEMS="0", OPENDECK_AUTOPLAY="0", OPENDECK_SCRIPT=script,
                        PULSE_SINK=SINK, PIPEWIRE_NODE=SINK, RUST_LOG="info,wgpu=off,naga=off", **cfg["env"])
+            if cfg.get("addr"):
+                env["OPENDECK_LINK_ADDR"] = cfg["addr"]
+            self.me = cfg.get("addr", ME)
             cmd = ["xvfb-run", "-a", "-s", "-screen 0 1700x1000x24", self.a.opendeck,
                    "--player", str(PLAYER), "--link-send", str(track)]
             if cfg.get("cpus"):
@@ -215,10 +226,9 @@ class Drift:
                 rec.kill(); rec.wait(); rec_out.close()
         return self.judge(name, series, synced_at, master_phases, rec_path, t_rec, rate, out)
 
-    @staticmethod
-    def device(state):
+    def device(self, state):
         for d in state.get("protocols", {}).get("prolink", {}).get("devices", []):
-            if d.get("number") == PLAYER and d.get("ip") == ME:
+            if d.get("number") == PLAYER and d.get("ip") == getattr(self, "me", ME):
                 return d
         return None
 

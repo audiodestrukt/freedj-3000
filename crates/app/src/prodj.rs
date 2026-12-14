@@ -914,23 +914,60 @@ fn listen_two(name: &str, port: u16, sock: UdpSocket, mut f: impl FnMut(&[u8], S
         }).ok()?;
     }
     drop(tx);
-    let latency = loopback_latency();
+    let mut net = LinkNet::from_env();
+    let start = Instant::now();
     thread::Builder::new().name(name.into()).spawn(move || {
         for (d, a, at) in rx {
-            if let Some(wait) = (at + latency).checked_duration_since(Instant::now()) { thread::sleep(wait); }
+            let due = start + net.deliver_at(at.duration_since(start));
+            if let Some(wait) = due.checked_duration_since(Instant::now()) { thread::sleep(wait); }
             if heard_from(a) { f(&d, a) }
         }
     }).ok()
 }
 
-/// `OPENDECK_LINK_LATENCY_MS`, with an own loopback address only: hear
-/// every Link packet that much later, as over Wi-Fi (tens to hundreds of
-/// ms), where two decks can each decide something before hearing the
-/// other's. Nothing else reads it.
-fn loopback_latency() -> Duration {
-    let ms = std::env::var("OPENDECK_LINK_LATENCY_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-    if ms > 0 { log::info!("ProDJ Link: hearing the loopback {ms} ms late"); }
-    Duration::from_millis(ms.min(2000))
+/// How a test network delivers Link packets, with an own loopback address
+/// only (nothing else reads these):
+/// - `OPENDECK_LINK_LATENCY_MS`: every packet that much late, as over Wi-Fi
+///   (tens to hundreds of ms), where two decks can each decide something
+///   before hearing the other's;
+/// - `OPENDECK_LINK_JITTER_MS`: plus a random 0..J ms each, in order (a
+///   packet never overtakes the one before);
+/// - `OPENDECK_LINK_BURST_MS`: held until the next multiple of B ms, as a
+///   phone or tablet's radio that dozes between access-point beacons
+///   (~102 ms) hears broadcasts in bursts.
+pub(crate) struct LinkNet { latency: Duration, jitter_ms: u64, burst_ms: u64, rng: u64, last: Duration }
+
+impl LinkNet {
+    fn from_env() -> LinkNet {
+        let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2000);
+        let n = LinkNet::new(ms("OPENDECK_LINK_LATENCY_MS"), ms("OPENDECK_LINK_JITTER_MS"), ms("OPENDECK_LINK_BURST_MS"));
+        if n.latency > Duration::ZERO || n.jitter_ms > 0 || n.burst_ms > 0 {
+            log::info!("ProDJ Link: hearing the loopback {} ms late, +0..{} ms jitter, in {} ms bursts",
+                       n.latency.as_millis(), n.jitter_ms, n.burst_ms);
+        }
+        n
+    }
+
+    pub(crate) fn new(latency_ms: u64, jitter_ms: u64, burst_ms: u64) -> LinkNet {
+        LinkNet { latency: Duration::from_millis(latency_ms), jitter_ms, burst_ms, rng: 0x9E37_79B9_7F4A_7C15, last: Duration::ZERO }
+    }
+
+    /// When a packet that arrived at `at` (since some start) is handed on.
+    pub(crate) fn deliver_at(&mut self, at: Duration) -> Duration {
+        let mut due = at + self.latency;
+        if self.jitter_ms > 0 {
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            due += Duration::from_micros(self.rng % (self.jitter_ms * 1000));
+        }
+        if self.burst_ms > 0 {
+            let b = self.burst_ms as u128 * 1000;
+            let us = due.as_micros().div_ceil(b) * b;
+            due = Duration::from_micros(us as u64);
+        }
+        due = due.max(self.last);
+        self.last = due;
+        due
+    }
 }
 
 fn listen_one(name: &str, port: u16, sock: UdpSocket, mut f: impl FnMut(&[u8], SocketAddr) + Send + 'static) -> Option<thread::JoinHandle<()>> {
@@ -2112,6 +2149,30 @@ impl ProDjSender {
 #[cfg(test)]
 mod claim_tests {
     use super::{pick_number, six_player_ok, ClaimAction, ClaimGuard, LinkState};
+
+    /// The test network's Wi-Fi model: late, jittered but in order, and in
+    /// bursts on the beacon interval.
+    #[test]
+    fn a_test_network_delivers_late_in_order_and_in_bursts() {
+        use super::LinkNet;
+        use std::time::Duration;
+        let ms = |v: u64| Duration::from_millis(v);
+        let mut plain = LinkNet::new(0, 0, 0);
+        assert_eq!(plain.deliver_at(ms(5)), ms(5), "no settings: as it came");
+        let mut late = LinkNet::new(30, 0, 0);
+        assert_eq!(late.deliver_at(ms(5)), ms(35));
+        let mut wifi = LinkNet::new(20, 40, 100);
+        let mut prev = Duration::ZERO;
+        for i in 0..200u64 {
+            let at = ms(i * 7);
+            let d = wifi.deliver_at(at);
+            assert!(d >= at + ms(20), "never earlier than the latency");
+            assert!(d <= at + ms(20 + 40 + 100), "never later than latency + jitter + one burst");
+            assert_eq!(d.as_micros() % 100_000, 0, "only on a burst");
+            assert!(d >= prev, "in order");
+            prev = d;
+        }
+    }
     use opendeck_link::ProDjLink;
     use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
