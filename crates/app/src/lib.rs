@@ -868,6 +868,12 @@ struct DeckApp {
     pub(crate) follow: Option<u8>,
     /// The track loaded for the followed player (its status's track).
     follow_on:         Option<opendeck_link::prodj::TrackRef>,
+    /// FOLLOW: the load of `follow_on` failed (the player's NFS or database
+    /// did not answer); try it again at this time.
+    follow_retry:      Option<Instant>,
+    /// The loaded track came without audio (`Prep::waveform_only`): its
+    /// length is known, its samples never arrive, and that's not a failure.
+    audio_less:        bool,
     follow_clock:      follow::FollowClock,
     follow_smooth:     follow::Smooth,
     /// The loaded grid as the clock reads it, and what it was built from.
@@ -1391,7 +1397,7 @@ impl DeckApp {
             indicators,
             fetch_rx: None,
             link_ports: LinkPorts::default(),
-            follow: None, follow_on: None,
+            follow: None, follow_on: None, follow_retry: None, audio_less: false,
             follow_clock: Default::default(), follow_smooth: Default::default(),
             follow_grid: Default::default(), follow_seen: None,
             stems_rx: None,
@@ -3045,7 +3051,7 @@ impl DeckApp {
         match load {
             Load::Local { path, analyze } => self.load_track(&path, analyze.as_deref()),
             Load::Link { ip, rel_path, analyze_rel, .. } => self.load_track_link(ip, &rel_path, &analyze_rel),
-            Load::Db { ip, id, title, rekordbox, sd } => self.load_track_db(ip, id, &title, rekordbox, sd),
+            Load::Db { ip, id, title, rekordbox, sd } => self.load_track_db(ip, id, &title, rekordbox, sd, false),
             Load::Catalog { id, title, artist } => self.load_catalog(&id, &title, &artist),
         }
     }
@@ -3149,7 +3155,12 @@ impl DeckApp {
     /// beat grid, then read the audio over the peer's NFS export.  A player's
     /// portmapper is on 111 and exports "/C/"; rekordbox uses 50111 and "/".
     /// All of that runs on a fetch thread; see [`poll_fetch`](Self::poll_fetch).
-    fn load_track_db(&mut self, ip: std::net::Ipv4Addr, id: u32, title: &str, rekordbox: bool, sd: bool) -> Result<()> {
+    /// `wave_only` (a FOLLOW deck, which never plays what it loads): when
+    /// the stick has rekordbox's colour waveform, load that, the grid and
+    /// the cues, and not the audio: a few KB over NFS instead of the whole
+    /// file, which a small player's NFS (the ESP) can't always serve while
+    /// it plays.
+    fn load_track_db(&mut self, ip: std::net::Ipv4Addr, id: u32, title: &str, rekordbox: bool, sd: bool, wave_only: bool) -> Result<()> {
         use opendeck_dbserver::{parse_beat_grid, Client, Slot};
         let slot = if rekordbox { Slot::Collection } else if sd { Slot::Sd } else { Slot::Usb };
         let device = if (1..=4).contains(&self.link.player()) { self.link.player() } else { 1 };
@@ -3196,6 +3207,17 @@ impl DeckApp {
             let want = if rekordbox { "/" } else if sd { "/B/" } else { "/C/" };
             let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
             let exports = nfs.exports()?;
+            if wave_only && !rekordbox {
+                if let Some((dat, ext)) = player_anlz(&mut nfs, &exports, &utf16(want), ip, id) {
+                    match DeckApp::grid_from_anlz_bytes(&dat, ext.as_deref(), prep.deck_sr, prep.deck_ch) {
+                        Some(a) if !a.rgb.is_empty() => {
+                            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                            return prep.waveform_only(name, path, a, meta, t0, tx);
+                        }
+                        _ => log::info!("LINK {ip}: track {id} has no rekordbox colour waveform; loading its audio to draw one"),
+                    }
+                }
+            }
             let (fh, size) = nfs_resolve(&mut nfs, &exports, &utf16(want), &path)?;
             // Cues, their colours and comments, loops and phrases: a player
             // serves none of them over dbserver (a CDJ-3000 answers its cue
@@ -3445,6 +3467,8 @@ impl DeckApp {
             let msg = match rx.try_recv() {
                 Ok(m) => m,
                 Err(mpsc::TryRecvError::Empty) => return,
+                // A track without audio is all there after Ready: the loader is done.
+                Err(mpsc::TryRecvError::Disconnected) if self.audio_less && self.loading.is_none() => { self.fetch_rx = None; return }
                 Err(mpsc::TryRecvError::Disconnected) => LoadMsg::Failed(anyhow::anyhow!("load thread died")),
             };
             match msg {
@@ -3455,7 +3479,7 @@ impl DeckApp {
                             self.audio.set_playing(true);
                             log::info!("autoload ok");
                         },
-                        Err(e) => { self.fetch_rx = None; self.play_on_load = false; log::warn!("load failed: {e:#}"); }
+                        Err(e) => { self.fetch_rx = None; self.play_on_load = false; log::warn!("load failed: {e:#}"); self.follow_failed(); }
                     }
                 }
                 LoadMsg::Grow(g) => {
@@ -3469,6 +3493,7 @@ impl DeckApp {
                         self.play_on_load = false;
                         log::warn!("load failed: {e:#}");
                         self.notify("COULD NOT LOAD THE TRACK");
+                        self.follow_failed();
                     } else if !self.audio.complete.load(Ordering::Relaxed) {
                         // The start played; the rest would not decode (a
                         // damaged tail).  The track ends where decoding did.
@@ -3760,6 +3785,11 @@ impl DeckApp {
         let st = self.link.peer_status.lock().ok().and_then(|m| m.get(&p).copied());
         self.follow_seen = st;
         let Some(st) = st else { return };
+        if self.follow_retry.is_some_and(|t| Instant::now() >= t) && self.fetch_rx.is_none() {
+            self.follow_retry = None;
+            if self.follow_on == Some(st.track) { log::info!("follow: trying player {p}'s track again"); }
+            self.follow_on = None;
+        }
         if !st.track_loaded || st.track.id == 0 || self.follow_on == Some(st.track) || self.fetch_rx.is_some() { return; }
         let src = if st.track.player == 0 { p } else { st.track.player };
         let Some(ip) = self.link.peers.lock().ok().and_then(|m| m.get(&src).copied()) else { return };
@@ -3769,9 +3799,21 @@ impl DeckApp {
         self.follow_clock.reset();
         self.follow_smooth.reset();
         log::info!("follow: player {p} loaded track {} from player {src} ({ip}), slot {}", st.track.id, st.track.slot);
-        if let Err(e) = self.load_track_db(ip, st.track.id, &format!("PLAYER {p}"), rekordbox, st.track.slot == 2) {
+        self.follow_retry = None;
+        if let Err(e) = self.load_track_db(ip, st.track.id, &format!("PLAYER {p}"), rekordbox, st.track.slot == 2, true) {
             log::warn!("follow: load from {ip}: {e:#}");
+            self.follow_failed();
         }
+    }
+
+    /// FOLLOW: the followed player's track did not load (its NFS or
+    /// database is down, busy or slow); ask again in a while rather than
+    /// never, as long as it still has that track.
+    fn follow_failed(&mut self) {
+        if self.follow.is_none() { return; }
+        const RETRY: Duration = Duration::from_secs(10);
+        log::info!("follow: the load failed; trying again in {} s", RETRY.as_secs());
+        self.follow_retry = Some(Instant::now() + RETRY);
     }
 
     /// The followed player's status, once its track is the one loaded here.
@@ -3847,6 +3889,7 @@ impl DeckApp {
         self.phrases_src    = (!p.phrases.is_empty()).then_some(phrases::Source::Rekordbox);
         self.phrases        = p.phrases;
         self.perform_delete = false;
+        self.audio_less = p.audio_less;
         if p.total > 0 { self.audio.load_streaming(Arc::clone(&p.samples), p.total, deck_sr, p.ch as u8)?; }
         else { self.audio.load_samples(Arc::clone(&p.samples), deck_sr, p.ch as u8)?; }
         self.restore_cues();
@@ -4245,7 +4288,7 @@ impl DeckApp {
             let sel = cdj3000::info_player(ctx, snap.player);
             snap.info_player = sel;
             if sel != snap.player {
-                if let (Some(st), Some(ip)) = (statuses.get(&sel), link.peers.lock().ok().and_then(|m| m.get(&sel).copied())) {
+                if let Some((st, ip)) = statuses.get(&sel).and_then(|st| Some((st, link.track_ip(sel, st.track)?))) {
                     if let Some(d) = remote.infos.get(ip, link.player(), st.track, db.clone(), remotewave::fetch_info) {
                         let m = &d.meta;
                         let color = link.media(st.track.player).into_iter().find(|x| x.slot == st.track.slot).map_or(0, |x| x.color);
@@ -4271,7 +4314,7 @@ impl DeckApp {
         if !cdj3000::waveform_view(ctx) { return; }
         let Some(p) = wave_view_player(link) else { return };
         let Some(st) = link.peer_status.lock().ok().and_then(|m| m.get(&p).copied()) else { return };
-        let Some(ip) = link.peers.lock().ok().and_then(|m| m.get(&p).copied()) else { return };
+        let Some(ip) = link.track_ip(p, st.track) else { return };
         let Some(data) = remote.waves.get(ip, link.player(), st.track, db, remotewave::fetch_wave) else { return };
         let Some(bpm) = st.bpm.filter(|b| *b > 0.0) else { return };
         let Some((pos, at)) = link.positions.lock().ok().and_then(|m| m.get(&p).copied()) else { return };
@@ -5212,6 +5255,9 @@ struct Prepared {
     /// Still decoding: the expected length in samples (the rest arrives as
     /// [`Grow`]s).  0 = `samples` is the whole track.
     total: u64,
+    /// No audio will come (`Prep::waveform_only`): `total` is the track's
+    /// length, `samples` stays empty.
+    audio_less: bool,
 }
 
 /// What a loader thread sends: the playable start of the track, longer
@@ -5269,6 +5315,41 @@ impl Prep {
             FetchedGrid::Beats(beats, cues) => DeckApp::grid_from_db(&beats, &cues, self.deck_sr, ch),
         };
         self.stream(f.name, std::path::PathBuf::from(&f.path), dec, grid_cue, f.t0, tx, None)
+    }
+
+    /// A FOLLOW deck's track from rekordbox's analysis alone: its colour
+    /// waveform (150 entries a second, which also gives the length), grid
+    /// and cues, and no audio (the deck never plays it).  `name` is the
+    /// file's name; `meta` the database's tags, when it had them.
+    fn waveform_only(&self, name: String, path: String, a: AnlzLoad, meta: Option<opendeck_dbserver::TrackMeta>,
+                     t0: Instant, tx: &LoadTx) -> Result<()> {
+        let (deck_sr, ch) = (self.deck_sr, self.deck_ch as usize);
+        let secs = a.rgb.len() as f64 / opendeck_mediaserver::DETAIL_PER_SEC as f64;
+        let total = (secs * deck_sr as f64).round() as u64 * ch as u64;
+        let waveform = WaveformCache {
+            columns: opendeck_mediaserver::columns_from_detail(&[], &a.rgb, &[]),
+            sample_rate: deck_sr,
+            hop_size: (deck_sr / opendeck_mediaserver::DETAIL_PER_SEC) as usize,
+        };
+        let mut tags = opendeck_decode::TrackTags::default();
+        if let Some(m) = meta {
+            (tags.title, tags.artist, tags.album, tags.genre, tags.key, tags.year, tags.comment, tags.bpm) =
+                (m.title, m.artist, m.album, m.genre, m.key, m.year, m.comment, m.bpm);
+        }
+        if tags.title.is_none() {
+            // "Artist - Title.mp3" as a CDJ shows a file with no tags: its name.
+            tags.title = Some(name.rsplit_once('.').map_or(name.as_str(), |(n, _)| n).to_string());
+        }
+        let rgb = Some(Arc::new(waveform_cpu::RbWave { detail: a.rgb, preview: a.rgb_preview }));
+        log::info!("load: {name}: rekordbox's waveform, grid and cues only, {secs:.1}s (a FOLLOW deck plays no audio) in {} ms", t0.elapsed().as_millis());
+        let p = Prepared {
+            name, path: std::path::PathBuf::from(path), tags,
+            samples: Arc::new(crate::pcm::Pcm::of(crate::pcm::new_id(), Vec::new())), ch, waveform,
+            beat_grid: Some(a.grid), cue_pt: a.cue, memory_cues: a.memory_cues, hot_cues: a.hot_cues, looks: a.looks,
+            phrases: a.phrases, rgb, grid_src: "rekordbox", t0, total, audio_less: true,
+        };
+        let _ = tx.send(LoadMsg::Ready(p));
+        Ok(())
     }
 
     /// Decode a track as a CDJ plays one: the deck becomes playable once the
@@ -5366,7 +5447,7 @@ impl Prep {
                     name: name.clone(), path: path.clone(), tags: tags.clone(),
                     samples: Arc::new(crate::pcm::Pcm::of(track_id, out.clone())), ch, waveform: if eof { wb.snapshot() } else { partial(&wb) },
                     beat_grid: beat_grid.clone(), cue_pt, memory_cues: memory_cues.clone(), hot_cues, looks: looks.clone(),
-                    phrases: rb_phrases.clone(), rgb: rb_rgb.clone(), grid_src, t0, total,
+                    phrases: rb_phrases.clone(), rgb: rb_rgb.clone(), grid_src, t0, total, audio_less: false,
                 };
                 log::info!("load: playable in {} ms ({:.1}s decoded)", t0.elapsed().as_millis(), out.len() as f64 / per_sec);
                 if tx.send(LoadMsg::Ready(p)).is_err() { return Ok(()); }
@@ -5591,7 +5672,7 @@ impl DeckApp {
         let now = Instant::now();
         let p = incoming_player(&statuses, &peers, &heard, &own, me, master, now)?;
         let st = statuses.get(&p).copied()?;
-        let ip = peers.get(&p).copied()?;
+        let ip = link.track_ip(p, st.track).or_else(|| peers.get(&p).copied())?;
         let db = self.browser.db_handle();
         let data = self.remote.waves.get(ip, me, st.track, db.clone(), remotewave::fetch_wave)?;
         let addr = Arc::as_ptr(&data) as usize;
@@ -6789,6 +6870,9 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     // Dev hooks for headless tests: OPENDECK_SYNC=1 / OPENDECK_MASTER=1.
     if std::env::var("OPENDECK_SYNC").map(|v| v == "1").unwrap_or(false)   { link.sync.store(true, Ordering::Relaxed); }
     if std::env::var("OPENDECK_MASTER").map(|v| v == "1").unwrap_or(false) { link.want_master.store(true, Ordering::Relaxed); }
+    // A later FOLLOW deck in a host with several shares the first one's
+    // Link number and starts no sender (prodj::ride).
+    let rides = cfg.follow.is_some() && prodj::ride(&link);
     let _prodj = prodj::ProDjHandle::listen(
         Arc::clone(&link),
         Arc::clone(&beat2_bpm),
@@ -6802,7 +6886,7 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     let link_grid = Arc::new(arc_swap::ArcSwap::from_pointee(beat_grid.clone()));
     // Live send flag: off = pure follower; pressing MASTER turns it on.
     let link_send_flag = Arc::new(AtomicBool::new(link_send));
-    let _prodj_tx = prodj::ProDjSender::start(Arc::clone(&link), prodj::SenderState {
+    let _prodj_tx = if rides { None } else { prodj::ProDjSender::start(Arc::clone(&link), prodj::SenderState {
         send_full:   Arc::clone(&link_send_flag),
         position:    Arc::clone(&audio.position),
         in_flight:   Arc::clone(&audio.in_flight),
@@ -6818,7 +6902,7 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
         loop_active: Arc::clone(&audio.loop_active),
         loop_start:  Arc::clone(&audio.loop_start),
         loop_end:    Arc::clone(&audio.loop_end),
-    });
+    }) };
 
     // ── 5. Input bus: control surfaces (MIDI, I2C) forward controls into this
     //       channel; deck state goes back to their LEDs through `indicators`.
@@ -7824,8 +7908,13 @@ mod follow_without_dbserver_tests {
         }
         assert!(t0.elapsed() < Duration::from_secs(5), "no wait on the missing dbserver: {:?}", t0.elapsed());
         assert_eq!(d.path, PathBuf::from(&t.rel_path), "it loaded the track its status named, by its export.pdb path");
+        // A FOLLOW deck plays nothing: the stick's analysis is all it takes
+        // (the waveform, and the length from it: the demo's 128 s track, not
+        // the 3 s file standing in for its audio, which never came).
         let secs = d.audio.len() as f64 / (SR as f64 * 2.0);
-        assert!((secs - 3.0).abs() < 0.05, "the whole file came over NFS: {secs:.2} s");
+        assert!(d.audio_less && d.audio.decoded_len() == 0, "no audio over NFS");
+        assert!((secs - 128.0).abs() < 0.5, "the analysed track's length: {secs:.2} s");
+        assert!(d.rb_rgb.is_some(), "rekordbox's colour waveform");
         assert!(d.beat_grid.is_some(), "with the stick's grid (its ANLZ, found through the same export)");
     }
 }
@@ -9340,11 +9429,47 @@ mod link_load_tests {
     }
 
     #[test]
+    fn a_follow_decks_track_from_rekordbox_analysis_alone_has_its_length_and_waveform_and_no_audio() {
+        let mut d = deck(2.0);
+        let (tx, rx) = mpsc::channel();
+        let a = AnlzLoad {
+            grid: BeatGrid::new_constant(0, 128.0), cue: 0, memory_cues: Vec::new(), hot_cues: [None; 8],
+            looks: CueLooks::default(), phrases: Vec::new(), rgb: vec![[7, 3, 1, 20]; 150 * 30], rgb_preview: Vec::new(),
+        };
+        d.prep().waveform_only("Artist - Title.mp3".into(), "/Contents/Artist - Title.mp3".into(), a, None, Instant::now(), &tx).unwrap();
+        let Ok(LoadMsg::Ready(p)) = rx.try_recv() else { panic!("ready at once") };
+        drop(tx);
+        d.apply_prepared(p).unwrap();
+        let secs = d.audio.len() as f64 / (SR as f64 * 2.0);
+        assert!((secs - 30.0).abs() < 0.01, "30 s, from 4,500 entries at 150 a second: {secs}");
+        assert_eq!(d.audio.decoded_len(), 0, "no audio");
+        assert_eq!(d.waveform.columns.len(), 150 * 30);
+        assert_eq!(d.track_tags.title.as_deref(), Some("Artist - Title"), "the file's name");
+        assert!((d.beat_grid.as_ref().unwrap().bpm - 128.0).abs() < 1e-9);
+        // The loader is done, not dead: nothing fails, the length stays.
+        d.fetch_rx = Some(rx);
+        d.poll_fetch();
+        assert!(d.fetch_rx.is_none());
+        assert!((d.audio.len() as f64 / (SR as f64 * 2.0) - 30.0).abs() < 0.01, "still 30 s");
+    }
+
+    #[test]
+    fn a_follow_load_from_a_stick_without_a_colour_waveform_still_brings_the_audio() {
+        let p = peer();
+        let mut d = deck(2.0);
+        d.link_ports = p.ports;
+        d.load_track_db(Ipv4Addr::LOCALHOST, p.id, "Click", false, false, true).unwrap();
+        finish(&mut d);
+        assert!(d.audio.complete.load(Ordering::Relaxed), "the audio, to draw a waveform from");
+        assert!(!d.audio_less);
+    }
+
+    #[test]
     fn a_track_from_a_players_usb_loads_with_its_grid_and_plays() {
         let p = peer();
         let mut d = deck(2.0);
         d.link_ports = p.ports;
-        d.load_track_db(Ipv4Addr::LOCALHOST, p.id, "Click", false, false).unwrap();
+        d.load_track_db(Ipv4Addr::LOCALHOST, p.id, "Click", false, false, false).unwrap();
         finish(&mut d);
         assert_eq!(d.path, std::path::PathBuf::from(&p.path), "the player's path for the track");
         assert!(d.audio.complete.load(Ordering::Relaxed), "the whole file came over NFS");
@@ -9442,7 +9567,7 @@ mod link_load_tests {
         let mut d = deck(2.0);
         let before = (d.path.clone(), d.audio.len());
         d.link_ports = p.ports;
-        d.load_track_db(Ipv4Addr::LOCALHOST, p.id + 99, "Missing", false, false).unwrap();
+        d.load_track_db(Ipv4Addr::LOCALHOST, p.id + 99, "Missing", false, false, false).unwrap();
         finish(&mut d);
         assert!(d.loading.is_none(), "LOADING cleared");
         assert_eq!((d.path.clone(), d.audio.len()), before, "the loaded track stays");
@@ -9457,7 +9582,7 @@ mod link_load_tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         d.link_ports = LinkPorts { query: free, portmap: Some(free) };
         let t0 = Instant::now();
-        d.load_track_db(Ipv4Addr::LOCALHOST, 1, "Gone", false, false).unwrap();
+        d.load_track_db(Ipv4Addr::LOCALHOST, 1, "Gone", false, false, false).unwrap();
         finish(&mut d);
         assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
         assert!(d.loading.is_none());
