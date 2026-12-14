@@ -82,6 +82,10 @@ pub struct LinkState {
     pub master_bpm:    AtomicU32,
     /// Bumped on every beat packet from the master — the phase reference.
     pub master_beat_seq: AtomicU64,
+    /// When the master's latest beat really fell, as [`MasterBeats`] reckons
+    /// it from the earliest-arriving packets: SYNC's phase is measured at
+    /// this instant, not when the packet happened to arrive.
+    pub master_beat_at: Mutex<Option<Instant>>,
     /// When we last took master, ms since `epoch` (0 = never).
     pub master_since_ms: AtomicU64,
     /// We hold master because we were playing alone (AutoMaster), not
@@ -268,6 +272,7 @@ impl LinkState {
             master_player: AtomicU32::new(0),
             master_bpm: AtomicU32::new(0.0f32.to_bits()),
             master_beat_seq: AtomicU64::new(0),
+            master_beat_at: Mutex::new(None),
             master_since_ms: AtomicU64::new(0),
             master_by_auto: AtomicBool::new(false),
             clash_first_ms: AtomicU64::new(0),
@@ -627,6 +632,63 @@ impl PeerPhase {
         let (k, f) = crate::snapshot::split_beat(self.phase);
         let shown = match self.bar_offset { Some(o) => ((k + o).rem_euclid(4) + 1) as u8, None => bib };
         (f, shown)
+    }
+}
+
+/// Where the master's beats really fall, from when its packets arrive.
+///
+/// A packet is never early, only late: by the network's delay, by jitter,
+/// and on Wi-Fi by up to a beacon interval (~102 ms) while the radio dozes
+/// and the access point holds broadcasts for the next beacon.  Phase-locking
+/// to every arrival put a synced deck a mean ~75 ms late and wobbling ±10 ms
+/// (tools/deckbench/drift.py `wifi`).  The master's beats are evenly spaced,
+/// so each arrival says "the beat fell at or before this"; over the last
+/// [`MasterBeats::WINDOW`] beats, the earliest of those, carried forward a
+/// whole number of beats, is the best estimate of the latest beat.  A wired
+/// link changes nothing (every packet is about as early as any other).
+#[derive(Default)]
+pub struct MasterBeats {
+    /// (arrival, beat count) of the recent beats; the count is ours, from
+    /// the spacing between arrivals.
+    seen: std::collections::VecDeque<(Instant, i64)>,
+    period_s: f64,
+}
+
+impl MasterBeats {
+    /// 64 beats: ~30 s at 126 BPM.  Jitter and the beacon wait add up, and
+    /// a packet early on both is rare: 16 beats left the estimate 41 ms
+    /// late, 64 left 34 (the unit test's Wi-Fi model, whose own floor is
+    /// 20).  Tempo drift between two clocks (tens of ppm) moves it ~1.5 ms
+    /// across the window; a tempo change starts it over.
+    pub const WINDOW: usize = 64;
+
+    /// A master beat arrived `at`, at `bpm`: when it fell (never after `at`).
+    pub fn on_beat(&mut self, at: Instant, bpm: f32) -> Instant {
+        if !(bpm > 20.0 && bpm < 400.0) { self.seen.clear(); return at; }
+        let period = 60.0 / bpm as f64;
+        // A new tempo is a new beat spacing: the old arrivals no longer
+        // line up with it (a pitch ride starts over each step).
+        if (period - self.period_s).abs() > self.period_s * 5e-4 { self.seen.clear(); }
+        self.period_s = period;
+        let k = match self.seen.back() {
+            None => 0,
+            Some(&(t, k)) => {
+                let beats = at.saturating_duration_since(t).as_secs_f64() / period;
+                // Lost packets skip beats; more than a few seconds of
+                // silence (or a jump) starts over.
+                if beats > 8.0 || beats < 0.5 { self.seen.clear(); 0 } else { k + beats.round() as i64 }
+            }
+        };
+        self.seen.push_back((at, k));
+        while self.seen.len() > Self::WINDOW { self.seen.pop_front(); }
+        // The earliest any arrival puts this beat.
+        // Arrival j, carried forward (k − kj) beats, puts this beat
+        // `(at − tj) − (k − kj)·period` before `at`.
+        let mut early = 0.0f64;
+        for &(t, kj) in &self.seen {
+            early = early.max(at.saturating_duration_since(t).as_secs_f64() - (k - kj) as f64 * period);
+        }
+        at.checked_sub(Duration::from_secs_f64(early.min(period / 2.0))).unwrap_or(at)
     }
 }
 
@@ -1247,7 +1309,7 @@ fn listen_beat(
     let sock = bind_shared(PORT_BEAT)?;
     log::info!("ProDJ Link: listening for beats on port {PORT_BEAT}");
     let tx = send_socket().ok()?;
-    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: HashMap::new() };
+    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: HashMap::new(), clock: MasterBeats::default() };
     spawn("prodj-rx-50001", PORT_BEAT, sock, move |data, addr| {
         log::debug!("ProDJ rx :50001 {} bytes from {addr} — {:02X?}", data.len(), data);
         diag_packet(50001, addr, data);
@@ -1263,11 +1325,13 @@ pub(crate) struct BeatRx {
     pub beat2_player: Arc<AtomicU32>,
     pub beat2_bib:    Arc<AtomicU32>,
     pub last_beat_at: HashMap<u8, Instant>,
+    /// The master's beat times, cleaned of network delay.
+    pub clock:        MasterBeats,
 }
 
 impl BeatRx {
     pub(crate) fn on_packet(&mut self, data: &[u8], addr: SocketAddr, now: Instant) -> Vec<Reply> {
-        let BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at } = self;
+        let BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at, clock } = self;
         let mut out = Vec::new();
         if note_position(link, data, now) { return out; }
         if let Some(b) = ProDjLink::parse_beat(data) {
@@ -1305,6 +1369,8 @@ impl BeatRx {
             }
             if master == b.player {
                 link.master_bpm.store(eff.to_bits(), Ordering::Relaxed);
+                let at = clock.on_beat(now, eff);
+                if let Ok(mut m) = link.master_beat_at.lock() { *m = Some(at); }
                 link.master_beat_seq.fetch_add(1, Ordering::Relaxed);
             }
             return out;
@@ -2049,7 +2115,12 @@ impl ProDjSender {
                             let seq = link.master_beat_seq.load(Ordering::Relaxed);
                             if seq != seen_master_beat {
                                 seen_master_beat = seq;
-                                if let Some((_, frac)) = clock.beat_now {
+                                if let Some((_, frac_now)) = clock.beat_now {
+                                    // Where we were when the master's beat fell (MasterBeats),
+                                    // not now: the packet's delay, and this loop's, taken off.
+                                    let fell = link.master_beat_at.lock().ok().and_then(|m| *m);
+                                    let since = fell.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.25));
+                                    let frac = (frac_now - since * master_bpm as f64 / 60.0).rem_euclid(1.0);
                                     let held = f32::from_bits(link.sync_offset.load(Ordering::Relaxed)) as f64;
                                     // One line per master beat: the end-to-end SHIFT GRID
                                     // test (tools/test_shift_grid.py) reads these.
@@ -2148,7 +2219,49 @@ impl ProDjSender {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::{pick_number, six_player_ok, ClaimAction, ClaimGuard, LinkState};
+    use super::{pick_number, six_player_ok, ClaimAction, ClaimGuard, Duration, Instant, LinkNet, LinkState, MasterBeats};
+
+    /// The tester's "SYNC doesn't keep sync" on Wi-Fi: beats that arrive
+    /// 20 ms late, jittered 0-40 ms and held for the ~102 ms beacon.  Taken
+    /// as they arrive they land 90 ms late on average and wander over
+    /// 125 ms; cleaned, ~34 ms and ~22 ms.  Not all the way to the fixed
+    /// 20 ms: 126 BPM's beat is almost exactly 4 2/3 beacons, so which part
+    /// of the beacon wait a beat gets changes only slowly, and that part is
+    /// a bias no window of arrivals can see.  On a wire nothing moves.
+    #[test]
+    fn beats_through_wifi_are_timed_by_the_earliest_arrivals() {
+        let t0 = Instant::now();
+        let period = Duration::from_secs_f64(60.0 / 126.0);
+        let run = |mut net: LinkNet| {
+            let mut mb = MasterBeats::default();
+            let (mut raw, mut clean) = (vec![], vec![]);
+            for k in 0..200u32 {
+                let fell = period * k;
+                let at = t0 + net.deliver_at(fell);
+                let got = mb.on_beat(at, 126.0);
+                if k >= 64 {
+                    let ms = |t: Instant| (t.duration_since(t0).as_secs_f64() - fell.as_secs_f64()) * 1000.0;
+                    raw.push(ms(at));
+                    clean.push(ms(got));
+                }
+            }
+            let span = |v: &[f64]| v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            (mean(&raw), span(&raw), mean(&clean), span(&clean))
+        };
+        let (raw_mean, raw_span, mean, span) = run(LinkNet::new(20, 40, 102));
+        eprintln!("wifi: arrivals {raw_mean:.1} ms late (span {raw_span:.1}); cleaned {mean:.1} ms (span {span:.1})");
+        assert!(raw_mean > 50.0 && raw_span > 80.0, "the model is as bad as Wi-Fi");
+        assert!(mean < 40.0, "cleaned beats {mean:.1} ms late (arrivals {raw_mean:.1})");
+        assert!(span < 30.0, "cleaned beats wander {span:.1} ms (arrivals {raw_span:.1})");
+        let (_, _, wired, wired_span) = run(LinkNet::new(0, 0, 0));
+        assert!(wired.abs() < 0.5 && wired_span < 0.5, "on a wire: {wired:.2} ms, span {wired_span:.2}");
+        // A tempo change starts the window over, at once: no stale beats.
+        let mut mb = MasterBeats::default();
+        for k in 0..70u32 { mb.on_beat(t0 + period * k, 126.0); }
+        let later = t0 + period * 70 + Duration::from_millis(30);
+        assert_eq!(mb.on_beat(later, 128.0), later, "a new tempo: the arrival as it stands");
+    }
 
     /// The test network's Wi-Fi model: late, jittered but in order, and in
     /// bursts on the beacon interval.
@@ -2927,7 +3040,7 @@ mod listener_tests {
             link: Arc::clone(link),
             beat2_bpm: Arc::new(AtomicU32::new(0)), beat2_anchor: Arc::new(AtomicU64::new(0)),
             beat2_player: Arc::new(AtomicU32::new(0)), beat2_bib: Arc::new(AtomicU32::new(0)),
-            last_beat_at: HashMap::new(),
+            last_beat_at: HashMap::new(), clock: MasterBeats::default(),
         }
     }
     /// A playing deck's status, with a track at `bpm` and `pitch`.

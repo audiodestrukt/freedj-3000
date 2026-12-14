@@ -156,6 +156,7 @@ impl PipelineStage for Stretcher {
     fn set_speed(&mut self, speed: f32) { self.inner().set_speed(speed) }
     fn set_pitch_semitones(&mut self, semitones: f32) { self.inner().set_pitch_semitones(semitones) }
     fn latency_frames(&self) -> usize { self.inner_ref().latency_frames() }
+    fn output_delay_frames(&self) -> usize { self.inner_ref().output_delay_frames() }
     fn reset(&mut self) { self.inner().reset() }
 }
 

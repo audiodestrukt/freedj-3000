@@ -78,5 +78,10 @@ pub trait PipelineStage: Send {
     /// Inherent algorithmic latency introduced by this stage, in frames.
     fn latency_frames(&self) -> usize;
 
+    /// Output frames by which what comes out lags what the input count
+    /// says it has reached: a stage that delivers a grain's output one hop
+    /// behind its input (Bungee).  The deck counts it as still to be heard.
+    fn output_delay_frames(&self) -> usize { 0 }
+
     fn reset(&mut self);
 }

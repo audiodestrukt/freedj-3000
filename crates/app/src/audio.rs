@@ -231,6 +231,10 @@ pub struct AudioStats {
     /// phase and the beats sent on Link all follow what is heard.  0 when
     /// the output cannot tell.
     pub out_latency_frames: AtomicU64,
+    /// The parts of it, for the log: the device's lead (µs from the
+    /// callback to its first frame heard) and its buffer, in frames.
+    pub out_lead_us: AtomicU64,
+    pub out_buffer_frames: AtomicU64,
 }
 
 /// A fixed extra output latency in ms (`OPENDECK_OUTPUT_LATENCY_MS`), on
@@ -875,6 +879,8 @@ impl Render {
     /// [`AudioStats::out_latency_frames`].  Real-time safe.
     pub fn report_latency(&self, to_play_s: f64, buffer_frames: usize, rate: u32) {
         self.stats.out_latency_frames.store(device_latency_frames(to_play_s, buffer_frames, rate), Ordering::Relaxed);
+        self.stats.out_lead_us.store((to_play_s.max(0.0) * 1e6) as u64, Ordering::Relaxed);
+        self.stats.out_buffer_frames.store(buffer_frames as u64, Ordering::Relaxed);
     }
 
     /// One buffer of output (interleaved, at the output's format), from the
@@ -2249,11 +2255,17 @@ impl Processor {
         let reported = self.stats.out_latency_frames.load(Ordering::Relaxed);
         if reported.abs_diff(self.logged_latency) > self.sample_rate as u64 / 200 {
             self.logged_latency = reported;
-            log::info!("audio: the output reports {:.1} ms after the ring", reported as f64 * 1000.0 / self.sample_rate as f64);
+            log::info!("audio: the output reports {:.1} ms after the ring (heard {:.1} ms after the callback, {}-frame buffers)",
+                       reported as f64 * 1000.0 / self.sample_rate as f64,
+                       self.stats.out_lead_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                       self.stats.out_buffer_frames.load(Ordering::Relaxed));
         }
         let device_frames = reported as f64 + extra_output_latency_ms() * self.sample_rate as f64 / 1000.0;
+        // A stretcher whose sound lags its own count (Bungee: one grain hop)
+        // has that much more output still to come before the held input.
+        let lag_frames = self.stretcher.output_delay_frames() as f64;
         let src_frames_ahead =
-            ((ring_out_frames as f64 + device_frames.max(0.0)) * spd as f64) as u64 + self.held.round() as u64;
+            ((ring_out_frames as f64 + lag_frames + device_frames.max(0.0)) * spd as f64) as u64 + self.held.round() as u64;
         self.in_flight.store(src_frames_ahead * file_ch as u64, Ordering::Relaxed);
         // A quantized turn is heard once what was read since it is all that
         // is queued: from then on the real cursor, and the new way.
@@ -3179,5 +3191,130 @@ mod seek_while_playing_tests {
         // A 110 Hz tone crosses zero, so a few silent samples are natural.
         assert!(gap < 8, "silence across the jump: {gap} frames");
         assert!(step < 0.05, "click across the jump: step {step}");
+    }
+}
+
+/// Where the deck says it is against what actually comes out of it.  The
+/// heard position (`position − in_flight`) is what SYNC phase-locks and
+/// what the beats sent on Link say; if it runs ahead of the sound, a
+/// synced deck is heard late by the difference (tools/deckbench/drift.py
+/// measured 56-85 ms on real outputs).  These clicks go through the real
+/// processor, stretcher and ring to a stand-in device with no latency of
+/// its own, and each one's way out is checked against where the deck said
+/// it was at that moment.
+#[cfg(test)]
+mod heard_accounting_tests {
+    use super::*;
+    use crate::audio_out::{AudioOut, Format, RenderSource, Running};
+    use std::sync::Mutex;
+
+    type Taps = Arc<std::sync::OnceLock<(Arc<AtomicU64>, Arc<AtomicU64>)>>;
+
+    /// 10 ms buffers at real time; keeps every sample it is given, and at
+    /// each callback, before it pulls, the deck's heard frame against the
+    /// output frame this buffer starts at: with no device latency, what is
+    /// heard right then.
+    struct Tap { sr: u32, taps: Taps, out: Arc<Mutex<Vec<f32>>>, marks: Arc<Mutex<Vec<(u64, f64)>>> }
+
+    impl AudioOut for Tap {
+        fn format(&self) -> Format { Format { sample_rate: self.sr, channels: 2 } }
+        fn start(self: Box<Self>, src: RenderSource) -> anyhow::Result<Running> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let sd = Arc::clone(&stop);
+            let mut fill = src.render();
+            let Tap { sr, taps, out, marks } = *self;
+            thread::spawn(move || {
+                let frames = sr as usize / 100;
+                let mut buf = vec![0f32; frames * 2];
+                let t0 = opendeck_types::time::Instant::now();
+                let mut done = 0u64;
+                let mut n = 0u32;
+                while !sd.load(Ordering::Relaxed) {
+                    if let Some((pos, fl)) = taps.get() {
+                        let heard = heard_sample(pos.load(Ordering::Relaxed), fl.load(Ordering::Relaxed), false) as f64 / 2.0;
+                        marks.lock().unwrap().push((done, heard));
+                    }
+                    fill.fill(&mut buf);
+                    out.lock().unwrap().extend(buf.iter().step_by(2));
+                    done += frames as u64;
+                    n += 1;
+                    let due = t0 + Duration::from_micros(10_000) * n;
+                    if let Some(w) = due.checked_duration_since(opendeck_types::time::Instant::now()) { thread::sleep(w); }
+                }
+            });
+            Ok(Running::stop_on_drop(stop))
+        }
+    }
+
+    /// (ms the deck's heard position runs ahead of the clicks it plays:
+    /// median, spread) at `speed`, with `engine`'s stretcher.
+    fn ahead_ms(speed: f32) -> (f64, f64) {
+        let _gain = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_output_gain_db(0.0);
+        let sr = 48_000u32;
+        let every = sr as usize / 2;                       // a click each half second
+        let secs = 8;
+        let mut track = vec![0f32; sr as usize * secs * 2];
+        for k in (every..sr as usize * secs).step_by(every) {
+            for j in 0..192 {          // 4 ms of 2 kHz
+                let s = 0.9 * (j as f32 * 2_000.0 * std::f32::consts::TAU / sr as f32).sin();
+                track[(k + j) * 2] = s;
+                track[(k + j) * 2 + 1] = s;
+            }
+        }
+        let taps: Taps = Default::default();
+        let out: Arc<Mutex<Vec<f32>>> = Default::default();
+        let marks: Arc<Mutex<Vec<(u64, f64)>>> = Default::default();
+        let tap = Tap { sr, taps: Arc::clone(&taps), out: Arc::clone(&out), marks: Arc::clone(&marks) };
+        let h = AudioHandle::start(Some((track, sr, 2)), TrackTags::default(), Box::new(tap)).unwrap();
+        h.speed_store(speed);
+        let _ = taps.set((Arc::clone(&h.position), Arc::clone(&h.in_flight)));
+        thread::sleep(Duration::from_millis(300));
+        h.set_playing(true);
+        thread::sleep(Duration::from_millis(5_500));
+        h.set_playing(false);
+        let out = out.lock().unwrap().clone();
+        let marks = marks.lock().unwrap().clone();
+        // Each click's way out: the first loud sample well after the last.
+        // The first second is left out: the deck starts from its pre-roll.
+        let mut errs = vec![];
+        let mut last = 0usize;
+        for (i, s) in out.iter().enumerate() {
+            if s.abs() > 0.2 && i > last + every / 2 {
+                last = i;
+                // Where the deck said it was at output frame i (the marks
+                // straddling it), against the click's own frame.
+                if let Some(w) = marks.windows(2).find(|w| w[0].0 <= i as u64 && (i as u64) < w[1].0) {
+                    if w[0].1 > sr as f64 {
+                        let said = w[0].1 + (i as u64 - w[0].0) as f64 * speed as f64;
+                        let click = ((said / every as f64).round() * every as f64).max(every as f64);
+                        errs.push((said - click) / sr as f64 * 1000.0 / speed as f64);
+                    }
+                }
+            }
+        }
+        let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let floor = { let mut a: Vec<f32> = out.iter().map(|v| v.abs()).collect(); a.sort_by(|x, y| x.partial_cmp(y).unwrap()); a[a.len() / 2] };
+        assert!(errs.len() >= 6, "{} clicks heard (peak {peak:.2}, median level {floor:.3}, {} frames)", errs.len(), out.len());
+        errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = errs[errs.len() / 2];
+        // One stray either side: the two atomics are read apart, so a
+        // reading can land between the ring's pull and the processor's refill.
+        let spread = errs[errs.len() - 2] - errs[1];
+        eprintln!("{} at {speed}x: heard position {med:+.2} ms ahead of the sound (spread {spread:.2} ms, {} clicks): {errs:.1?}",
+                  opendeck_timestretch::Engine::from_env().name(), errs.len());
+        (med, spread)
+    }
+
+    #[test]
+    fn the_heard_position_is_what_comes_out_at_normal_speed() {
+        let (ms, spread) = ahead_ms(1.0);
+        assert!(ms.abs() < 2.0 && spread < 3.0, "{ms:+.2} ms ahead (spread {spread:.2})");
+    }
+
+    #[test]
+    fn the_heard_position_is_what_comes_out_when_synced_faster() {
+        let (ms, spread) = ahead_ms(1.05);
+        assert!(ms.abs() < 2.0 && spread < 3.0, "{ms:+.2} ms ahead (spread {spread:.2})");
     }
 }

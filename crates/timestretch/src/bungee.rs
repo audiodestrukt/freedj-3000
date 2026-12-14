@@ -123,6 +123,13 @@ impl PipelineStage for BungeeStage {
         unsafe { bungee_sys::od_bungee_latency(self.handle.0) }.max(0.0).round() as usize
     }
 
+    /// The sound runs behind the shim's own count by where the next frame
+    /// falls between the grains it was made from: two synthesis hops (1 024
+    /// frames at 48 kHz), checked by the deck's heard-accounting test.
+    fn output_delay_frames(&self) -> usize {
+        unsafe { bungee_sys::od_bungee_output_delay(self.handle.0) }.max(0) as usize
+    }
+
     fn reset(&mut self) {
         unsafe { bungee_sys::od_bungee_reset(self.handle.0) }
     }

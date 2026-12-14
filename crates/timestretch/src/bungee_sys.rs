@@ -20,4 +20,5 @@ extern "C" {
     ) -> c_int;
     pub fn od_bungee_latency(p: *mut c_void) -> c_double;
     pub fn od_bungee_reset(p: *mut c_void);
+    pub fn od_bungee_output_delay(p: *mut c_void) -> c_int;
 }

@@ -468,6 +468,9 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
     // On a pair: the deck's stereo, rendered here, then placed.  Sized for
     // any period a device hands out; it grows (once) only past that.
     let mut stereo = vec![0f32; if pair.is_some() { 16_384 } else { 0 }];
+    // The largest buffer asked for: the first callback fills the whole
+    // device buffer, so this is its size (see `alsa_lead_s`).
+    let mut most = 0usize;
     let stream = device
         .build_output_stream::<f32, _, _>(
             &config,
@@ -480,7 +483,9 @@ fn build_stream(device: &cpal::Device, config: &cpal::StreamConfig, src: &Render
                 // heard position (and so SYNC and Link) must count.
                 let ts = info.timestamp();
                 let to_play = ts.playback.duration_since(&ts.callback).map_or(0.0, |d| d.as_secs_f64());
-                fill.report_latency(to_play, out.len() / channels, rate);
+                let frames = out.len() / channels;
+                most = most.max(frames);
+                fill.report_latency(alsa_lead_s(to_play, most, frames, rate), frames, rate);
                 match pair {
                     None => fill.fill(out),
                     Some(first) => {
@@ -530,6 +535,39 @@ mod no_device_tests {
         // (44 100 samples); allow the ring's slack either way.
         let d = p2 - p1;
         assert!(d > 10_000 && d < 60_000, "advanced {d} in 0.5 s");
+    }
+}
+
+/// When the first frame of this callback's buffer is heard, in seconds.
+/// cpal's ALSA backend asks for whatever the buffer has room for (`avail`,
+/// a period or more) and fills it all, so everything else in the buffer
+/// (`buffer − avail`; the largest request is the buffer, which the first
+/// callback fills whole) plays first.  cpal's own figure comes from the
+/// status delay, which PipeWire's ALSA plugin leaves at 0: that hid 73 ms
+/// of a 100 ms buffer, and a synced deck was heard that much late
+/// (tools/deckbench/drift.py).  The larger of the two, so an output that
+/// reports more keeps it.
+pub(crate) fn alsa_lead_s(reported_s: f64, most_frames: usize, frames: usize, rate: u32) -> f64 {
+    let queued = most_frames.saturating_sub(frames) as f64 / rate.max(1) as f64;
+    if reported_s.is_finite() { reported_s.max(queued) } else { queued }
+}
+
+#[cfg(test)]
+mod lead_tests {
+    use super::*;
+
+    /// PipeWire through ALSA: a 4 800-frame buffer topped up 1 280 frames
+    /// at a time, the status delay 0.  The 3 520 frames already queued
+    /// play first: 73 ms, not 0.
+    #[test]
+    fn what_is_already_queued_plays_first() {
+        let ms = |s: f64| (s * 1000.0 * 10.0).round() / 10.0;
+        assert_eq!(ms(alsa_lead_s(0.0, 4_800, 4_800, 48_000)), 0.0, "the first fill: nothing ahead of it");
+        assert_eq!(ms(alsa_lead_s(0.0, 4_800, 1_280, 48_000)), 73.3);
+        assert_eq!(ms(alsa_lead_s(0.090, 4_800, 1_280, 48_000)), 90.0, "a device that reports more keeps it");
+        assert_eq!(ms(alsa_lead_s(f64::NAN, 2_048, 512, 48_000)), 32.0);
+        // CoreAudio, AAudio: the same buffer every time, their own figure.
+        assert_eq!(ms(alsa_lead_s(0.012, 512, 512, 48_000)), 12.0);
     }
 }
 
