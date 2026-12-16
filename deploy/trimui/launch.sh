@@ -152,9 +152,12 @@ run() {
   fi
 }
 
-# ── Tracks: the first two in the music folder ───────────────────────────────
-list=$(find "$OPENDECK_MUSIC" -maxdepth 2 -type f \( -iname '*.mp3' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.aif*' \) 2>/dev/null | sort | head -2)
+# ── Tracks: the first two in the music folder, or OPENDECK_TRACK_A / _B ────
+list=$(find "$OPENDECK_MUSIC" -maxdepth 4 -type f \( -iname '*.mp3' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.aif*' \) 2>/dev/null | sort | head -2)
 a=$(echo "$list" | sed -n 1p); b=$(echo "$list" | sed -n 2p)
+# settings.env can name them: OPENDECK_TRACK_A=/mnt/SDCARD/Music/...
+[ -f "$OPENDECK_TRACK_A" ] && a="$OPENDECK_TRACK_A"
+[ -f "$OPENDECK_TRACK_B" ] && b="$OPENDECK_TRACK_B"
 [ -n "$b" ] || b="$a"                     # one track: on both decks
 echo "-- tracks: $a | $b" >> diag.txt
 
