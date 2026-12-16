@@ -69,7 +69,6 @@ export OPENDECK_FULLSCREEN=1
 export OPENDECK_BARE_SCREEN=1             # the deck's screen only: the pad is the control
 export OPENDECK_HIDE_CURSOR=1
 export OPENDECK_STRETCH=wsola             # the light stretcher (four Cortex-A53s)
-export OPENDECK_DVS=off
 export OPENDECK_MLOCK=0
 export OPENDECK_IDLE_FPS=10
 export OPENDECK_LAUNCH_STREAM=1
@@ -126,6 +125,9 @@ pcm.opendeck4mix {
     }
 }
 EOF
+  # DVS (MENU → DVS): the record from the same interface, inputs 1/2
+  # (OPENDECK_DVS_INPUTS=3/4 in settings.env for the other pair).
+  export OPENDECK_DVS_DEVICE="${OPENDECK_DVS_DEVICE:-front:CARD=$(sed -n "s/^ *$card \[\([^ ]*\) *\].*/\1/p" /proc/asound/cards)}"
   export OPENDECK_AUDIO_DEVICE=opendeck4
   export OPENDECK_AUDIO_CHANNELS=1-2
   DECK_AUDIO="--audio-device-b opendeck4 --audio-channels-b 3-4"
