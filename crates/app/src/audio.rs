@@ -53,15 +53,34 @@ const LAND_XFADE_S: f32 = 0.005;
 /// small enough that the pitch fader response feels instant.
 const RING_BUFFER_SAMPLES: usize = 8_192;
 
-/// Ring length in samples: the default above (~93 ms of stereo 44.1 k), or
-/// OPENDECK_RING_MS at the device rate — more decode-ahead for a board whose
-/// scheduler cannot wake the processor in time (a single-core Pi).  The ring
-/// is flushed on every seek, so a longer one does not delay CUE.
-fn ring_samples(device_sr: u32, device_ch: usize) -> usize {
+/// The default ring's room, seconds: what [`fill_target`] may grow into for
+/// an output that asks for big chunks.  How far the ring actually fills is
+/// [`fill_target`]'s (two of the output's largest requests): an output
+/// asking 256 frames at a time keeps the ring as short as ever, so the
+/// pitch fader answers as fast; one whose callback, woken late, asks for a
+/// whole 85 ms buffer at once (a TrimUI Brick's dmix: 4 064 frames at
+/// 48 kHz) gets the room for it.  A fixed 8 192-sample ring had ~6 100
+/// samples ready for that 8 128-sample request, and the rest was silence:
+/// an underrun every 20-60 s, each knocking SYNC 16-19 ms off.
+const RING_ROOM_S: f64 = 0.3;
+
+/// Ring length in samples, and whether its fill is capped at
+/// [`fill_target`]: the default (room for [`RING_ROOM_S`], capped), or
+/// OPENDECK_RING_MS at the device rate, filled whole — more decode-ahead
+/// for a board whose scheduler cannot wake the processor in time (a
+/// single-core Pi).  The ring is flushed on every seek, so a longer one
+/// does not delay CUE.
+fn ring_samples(device_sr: u32, device_ch: usize) -> (usize, bool) {
     match std::env::var("OPENDECK_RING_MS").ok().and_then(|v| v.parse::<f64>().ok()) {
-        Some(ms) if ms > 0.0 => ((ms / 1000.0 * device_sr as f64) as usize * device_ch).max(BACK_PRESSURE_SLOTS * 2),
-        _ => RING_BUFFER_SAMPLES,
+        Some(ms) if ms > 0.0 => (((ms / 1000.0 * device_sr as f64) as usize * device_ch).max(BACK_PRESSURE_SLOTS * 2), false),
+        _ => (default_ring(device_sr, device_ch), true),
     }
+}
+
+/// The default ring's length: [`RING_ROOM_S`] at the device rate, never
+/// less than the old fixed [`RING_BUFFER_SAMPLES`].
+fn default_ring(device_sr: u32, device_ch: usize) -> usize {
+    RING_BUFFER_SAMPLES.max((RING_ROOM_S * device_sr as f64) as usize * device_ch)
 }
 
 /// Best-effort SCHED_FIFO for an audio thread (Linux).  Needs an rtprio
@@ -535,12 +554,13 @@ impl AudioHandle {
     /// Everything after the output is chosen.
     fn start(initial: Option<(Vec<f32>, u32, usize)>, tags: TrackTags, out: Box<dyn AudioOut>) -> Result<Self> {
         let Format { sample_rate, channels } = out.format();
-        Self::start_ring(initial, tags, out, ring_samples(sample_rate, channels))
+        let (ring_len, cap_fill) = ring_samples(sample_rate, channels);
+        Self::start_ring(initial, tags, out, ring_len, cap_fill)
     }
 
     /// `start` with the ring `ring_len` samples long (OPENDECK_RING_MS's, or
-    /// a test's).
-    fn start_ring(initial: Option<(Vec<f32>, u32, usize)>, tags: TrackTags, out: Box<dyn AudioOut>, ring_len: usize) -> Result<Self> {
+    /// a test's), filled only to [`fill_target`] when `cap_fill`.
+    fn start_ring(initial: Option<(Vec<f32>, u32, usize)>, tags: TrackTags, out: Box<dyn AudioOut>, ring_len: usize, cap_fill: bool) -> Result<Self> {
         let Format { sample_rate: device_sr, channels: device_ch } = out.format();
         // ── 1. Initial track, or an empty deck.  Empty takes the device rate, in stereo
         //       and starts paused; the processor idles until a track loads. ─────
@@ -585,7 +605,8 @@ impl AudioHandle {
         };
 
         // ── 4. Ring buffer ─────────────────────────────────────────────────────
-        if ring_len != RING_BUFFER_SAMPLES { log::info!("audio ring: {} samples ({:.0} ms)", ring_len, ring_len as f64 / device_ch as f64 / device_sr as f64 * 1000.0); }
+        log::info!("audio ring: {} samples ({:.0} ms){}", ring_len, ring_len as f64 / device_ch as f64 / device_sr as f64 * 1000.0,
+                   if cap_fill { ", filled to twice the output's largest request" } else { ", filled whole" });
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_len);
         let stats = Arc::new(AudioStats::default());
         let dvs = Arc::new(crate::dvs::DvsShared::default());
@@ -636,6 +657,8 @@ impl AudioHandle {
                     ring_len,
                     proc_stats,
                 );
+        let mut proc = proc;
+        proc.cap_fill = cap_fill;
         // Its own thread, or (an output with none) the output's callback.
         let (processor, inline) = if out.runs_processor() {
             (None, Some(proc))
@@ -1790,7 +1813,7 @@ impl Processor {
             logged_latency: 0,
             samples, position, playing, speed, key_lock, key_shift, lp, drain_flag, in_flight, seek_request, jump,
             stems, complete, dvs, sample_rate, file_ch, device_ch, producer, ring_len, stats,
-            cap_fill: ring_len == RING_BUFFER_SAMPLES,
+            cap_fill: true,   // start_ring sets it
             stretcher,
             proc_pos: 0,
             ts_out: Vec::with_capacity(BLOCK_FRAMES * file_ch * 8),
@@ -2600,7 +2623,7 @@ mod back_pressure_tests {
         let sr = 48_000;
         let ring = 4 * RING_BUFFER_SAMPLES;
         let h = AudioHandle::start_ring(Some((vec![0.1f32; sr as usize * 2 * 6], sr, 2)), TrackTags::default(),
-                                        Box::new(PacedOut::realtime(sr)), ring).unwrap();
+                                        Box::new(PacedOut::realtime(sr)), ring, false).unwrap();
         h.set_playing(true);
         std::thread::sleep(Duration::from_millis(200));
         let p0 = h.position.load(Ordering::Relaxed);
@@ -2644,7 +2667,7 @@ mod back_pressure_tests {
         let run = |ring: usize| {
             let samples = vec![0.1f32; sr as usize * 2 * 8];
             let out = PacedOut { sample_rate: sr, frames: 256, every_us: 5_333, trace: None, runs_processor: false };
-            let h = AudioHandle::start_ring(Some((samples, sr, 2)), TrackTags::default(), Box::new(out), ring).unwrap();
+            let h = AudioHandle::start_ring(Some((samples, sr, 2)), TrackTags::default(), Box::new(out), ring, ring == RING_BUFFER_SAMPLES).unwrap();
             h.set_playing(true);
             std::thread::sleep(Duration::from_millis(500));
             let before = h.stats.underrun_events.load(Ordering::Relaxed);
@@ -2687,6 +2710,48 @@ mod back_pressure_tests {
         std::thread::sleep(Duration::from_millis(2500));
         let after = h.stats.underrun_events.load(Ordering::Relaxed);
         assert_eq!(after - before, 0, "underruns while playing steadily: {}", after - before);
+    }
+
+    /// The TrimUI Brick's dmix, woken late, asks for a whole 85 ms buffer at
+    /// once (4 064 frames at 48 kHz).  The default ring must have that ready:
+    /// a fixed 8 192-sample ring had ~6 100 and played the rest as silence
+    /// (an underrun every 20-60 s on the Brick, each knocking SYNC 16-19 ms
+    /// off for 4-7 beats).  Through the default ring, as a deck starts it.
+    #[test]
+    fn a_device_taking_a_whole_85_ms_buffer_at_once_never_starves() {
+        let sr = 48_000;
+        let samples = vec![0.1f32; sr as usize * 2 * 8];
+        let h = AudioHandle::start(Some((samples, sr, 2)), TrackTags::default(),
+                                   Box::new(PacedOut { sample_rate: sr, frames: 4_064, every_us: 84_667, trace: None, runs_processor: false })).unwrap();
+        h.set_playing(true);
+        std::thread::sleep(Duration::from_millis(900));    // past the start-up fill
+        let before = h.stats.underrun_events.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(3000));
+        let after = h.stats.underrun_events.load(Ordering::Relaxed);
+        assert_eq!(after - before, 0, "underruns while playing steadily: {}", after - before);
+    }
+
+    /// The default ring's room costs a small-request output nothing: it
+    /// fills to the same target, so the pitch fader is heard as soon.
+    #[test]
+    fn the_default_ring_fills_no_further_for_a_small_request_output() {
+        let sr = 48_000u32;
+        let run = |ring: usize| {
+            let out = PacedOut { sample_rate: sr, frames: 256, every_us: 5_333, trace: None, runs_processor: false };
+            let h = AudioHandle::start_ring(Some((vec![0.1f32; sr as usize * 2 * 6], sr, 2)), TrackTags::default(), Box::new(out), ring, true).unwrap();
+            h.set_playing(true);
+            std::thread::sleep(Duration::from_millis(500));
+            let mut most = 0usize;
+            for _ in 0..150 {
+                std::thread::sleep(Duration::from_millis(10));
+                most = most.max(h.in_flight.load(Ordering::Relaxed) as usize / 2);
+            }
+            most
+        };
+        let (old, new) = (run(RING_BUFFER_SAMPLES), run(default_ring(sr, 2)));
+        eprintln!("queued ahead at 256-frame requests: {old} frames in the old ring, {new} in the default");
+        assert!(default_ring(sr, 2) > 2 * RING_BUFFER_SAMPLES, "room for the Brick's requests");
+        assert!(new <= old + 512, "the default ring queues {new} frames, the old {old}: the fader would lag");
     }
 }
 

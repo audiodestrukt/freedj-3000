@@ -72,12 +72,9 @@ export OPENDECK_HIDE_CURSOR=1
 # (rt_budget, +8 %), beats as exact as full R3, which needs 1.26 and
 # cannot keep up.  Each deck runs on its own core.
 export OPENDECK_STRETCH=r3-short
-# A ring long enough for the output's late wakes: woken late, the dmix
-# asks for ~4 064 frames at once (8 128 samples, 85 ms), more than the
-# default 8 192-sample ring has ready running 3/4 full, and the rest was
-# silence (an underrun every 20-60 s, each knocking SYNC 16-19 ms off for
-# 4-7 beats).  The Pi's cure (docs/bugfixes/pi-usb-audio-dropouts.md).
-export OPENDECK_RING_MS=${OPENDECK_RING_MS:-160}
+# No OPENDECK_RING_MS: the deck's ring sizes itself to the output's
+# requests (the dmix, woken late, asks for 85 ms at once), and a fixed one
+# would be filled whole, slowing the pitch fader for nothing.
 export OPENDECK_MLOCK=0
 export OPENDECK_IDLE_FPS=10
 export OPENDECK_LAUNCH_STREAM=1

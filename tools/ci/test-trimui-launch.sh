@@ -47,8 +47,8 @@ grep -q "wifi power save: was 'on', now off" "$work/app/diag.txt" || fail "diag.
 echo "ok: power save off while the deck ran, back on after"
 [ "$(cat "$work/stretch")" = r3-short ] || fail "key lock: $(cat "$work/stretch"), want r3-short"
 echo "ok: key lock on Rubber Band R3 short"
-[ "$(cat "$work/ring")" -ge 120 ] 2>/dev/null || fail "ring $(cat "$work/ring") ms: too short for the dmix's late-wake requests (85 ms)"
-echo "ok: a $(cat "$work/ring") ms ring"
+[ -z "$(cat "$work/ring")" ] || fail "OPENDECK_RING_MS=$(cat "$work/ring"): a fixed ring is filled whole; the deck sizes its own"
+echo "ok: the deck sizes its own ring"
 
 # A reconnect turns it back on mid-set: the launcher says off again, and
 # stops saying it once the deck has quit.

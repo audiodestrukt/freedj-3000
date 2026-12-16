@@ -274,14 +274,21 @@ The slide-and-correct after each underrun is the "sawtooth" heard against
 the XDJ. Each one came with the output asking for 4 064 frames at once
 (ALSA after a late wake), more than the default ring had ready: the Pi's
 bug (`docs/bugfixes/pi-usb-audio-dropouts.md`), the same cure, a longer
-ring (`OPENDECK_RING_MS=160`, set by the launcher).
+ring. First as a launcher setting (`OPENDECK_RING_MS=160`); now in the
+engine for every platform: the default ring has 300 ms of room and fills to
+twice the output's largest request (`audio::RING_ROOM_S`, tested with a
+stand-in device taking 4 064 frames every 85 ms).
 
 With the 160 ms ring (another track, XDJ at +1.75 % then +2.65 %, 303
 steady beats over 141 s): **no underrun after the start of play** (was 4 in
 3 min); median 1.9 ms, 90 % within 5.1 ms, 99 % within 9.7 ms, worst 17.6 ms,
 mean +0.06 ms, beat-to-beat step 2.3 ms. One open event: as the XDJ's pitch
 moved +1.75 → +2.65 %, the Brick read 158 ms ahead and took ~12 beats to
-come back.
+come back. That was not the fader: the Brick's output thread woke more than
+the dmix's 43 ms buffer late twice in a row (ALSA restarted it, "4064-frame
+buffers" in the log), and a restart drops what was queued in the device, so
+the sound skipped ahead ~2 × 64 ms and SYNC pulled it back. ~23 such restarts
+in 3 min: the ring now hides the silence, not the skip. Open.
 
 Recording both decks on the MAYA does not work with a loud track: the XDJ's
 fixed line out clipped 24-38 % of the samples. `tools/deckbench/remote_deck.py`
