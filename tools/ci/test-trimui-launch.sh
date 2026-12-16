@@ -8,6 +8,7 @@ set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+export OPENDECK_STAY_AWAKE="$work/stay_awake"   # never the real /tmp/stay_awake
 
 setup() {
   rm -rf "$work/app" "$work/bin"; mkdir -p "$work/app" "$work/bin"
@@ -18,6 +19,7 @@ setup() {
 case "\$1" in --version|--list-audio-devices) echo opendeck; exit 0;; esac
 cat "$work/ps" >> "$work/ran-with"
 echo "\$OPENDECK_STRETCH" > "$work/stretch"
+[ -e "$work/stay_awake" ] && echo yes > "$work/awake-while" || echo no > "$work/awake-while"
 EOF
   # iw: power save is a file.
   cat > "$work/bin/iw" <<EOF
@@ -33,8 +35,11 @@ EOF
 fail() { echo "FAIL: $*"; exit 1; }
 
 setup
-PATH="$work/bin:$PATH" sh "$work/app/launch.sh" >/dev/null 2>&1 || true
+OPENDECK_STAY_AWAKE="$work/stay_awake" PATH="$work/bin:$PATH" sh "$work/app/launch.sh" >/dev/null 2>&1 || true
 [ -s "$work/ran-with" ] || fail "the deck never ran"
+[ "$(cat "$work/awake-while")" = yes ] || fail "TrimUI could put the deck to sleep: no stay_awake while it ran"
+[ -e "$work/stay_awake" ] && fail "stay_awake left behind after the deck quit"
+echo "ok: no sleep while the deck ran, sleep allowed again after"
 grep -qx on "$work/ran-with" && fail "the deck ran with power save on: $(tr '\n' ' ' < "$work/ran-with")"
 [ "$(cat "$work/ps")" = on ] || fail "power save not put back (now $(cat "$work/ps"))"
 grep -q "wifi power save: was 'on', now off" "$work/app/diag.txt" || fail "diag.txt does not say what it did"

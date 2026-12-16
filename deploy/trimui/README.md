@@ -48,6 +48,9 @@ lighter choices. All the Brick's measurements (CPU per engine, beat placement,
 Wi-Fi delivery with power save on and off, running load):
 `deploy/r36/PLATFORM.md`, "Measurements: TrimUI Brick".
 
+The handheld does not sleep while the deck runs (the launcher holds TrimUI's
+`/tmp/stay_awake`; otherwise it suspends after 5 minutes without a button press).
+
 Wi-Fi power save is turned off while the deck runs and put back after:
 with it on, the Brick's radio dozes between beacons and Link beats arrive
 up to ~300 ms late, so SYNC against an XDJ wanders. `OPENDECK_WIFI_POWERSAVE=keep`

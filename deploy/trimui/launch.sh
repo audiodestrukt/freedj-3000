@@ -213,6 +213,19 @@ if [ "${OPENDECK_WIFI_POWERSAVE:-off}" != keep ] && command -v iw >/dev/null 2>&
   ps_loop=$!
 fi
 
+# ── No sleep while the deck runs ──────────────────────────────────────────
+# TrimUI's keymon dims after `dimtime` (system.json, 300 s) without a
+# button press, then turns the LCD off and suspends (echo mem >
+# /sys/power/state): a set run from a turntable or SYNC presses nothing, and
+# the deck went to sleep mid-set with its audio and Wi-Fi dead on waking.
+# keymon skips that while /tmp/stay_awake exists.  OPENDECK_STAY_AWAKE (a
+# path, or "keep" to leave it alone) is for the test.
+awake=${OPENDECK_STAY_AWAKE:-/tmp/stay_awake}; made_awake=""
+if [ "$awake" != keep ] && [ ! -e "$awake" ]; then
+  : > "$awake" 2>/dev/null && made_awake=1
+  echo "-- sleep: held off ($awake)" >> diag.txt
+fi
+
 # ── Run: TrimUI's display driver first, then KMSDRM; GPU, then software ────
 : > log.txt
 ok=0
@@ -234,5 +247,6 @@ for vd in auto mali KMSDRM; do
 done
 [ $ok = 1 ] || echo "== no video driver worked: see diag.txt ==" >> log.txt
 [ -n "${ps_loop:-}" ] && kill "$ps_loop" 2>/dev/null
+[ -n "$made_awake" ] && rm -f "$awake"
 [ "$ps_was" = on ] && iw dev wlan0 set power_save on 2>/dev/null
 sync

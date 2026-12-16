@@ -251,3 +251,9 @@ The Brick suspends with the deck running (an 8-hour gap in one log); on
 wake every ALSA stream fails (`POLLERR`) and Wi-Fi is gone, which looks like
 "drops off the network". Its DHCP address can change on the way back
 (.59 → .55 here): find it by MAC (`ip neigh`).
+
+What suspends it is TrimUI's `keymon`: after `dimtime` (`/mnt/UDISK/system.json`,
+300 s) without a button press it dims, turns the LCD off and runs
+`echo mem > /sys/power/state`. A set run from a turntable or SYNC presses no
+buttons. keymon skips this while `/tmp/stay_awake` exists, so the launcher
+creates it for the run and removes it after (only if it made it).

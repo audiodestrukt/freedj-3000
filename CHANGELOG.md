@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - **SYNC to a master whose tempo moves keeps its clean beat timing on Wi-Fi.** The earliest-arrival window (1.0.1) started over whenever the master's tempo changed by more than 0.05 %, and a DVS record, a pitch ride or a fader that never sits still changes it nearly every beat, so the synced deck went back to chasing raw arrivals. Each remembered beat is now carried forward through the tempo of every beat in between; only a step of more than 4 % (a new track) starts over. Through the Wi-Fi test model with a master wobbling ±0.4 %: from ~80 ms late, wandering over 130 ms, to ~27 ms late, wandering 11 ms.
+- **The TrimUI Brick no longer goes to sleep mid-set.** Its `keymon` suspends after 5 minutes without a button press, and a set run from a turntable or SYNC presses none: the deck woke with its audio streams and Wi-Fi dead. The launcher holds `/tmp/stay_awake` (which keymon honours) while the deck runs.
 - **The TrimUI launcher turns Wi-Fi power save off while the deck runs** (says so again every 30 s, as a reconnect can turn it back on, and puts it back after; `OPENDECK_WIFI_POWERSAVE=keep` leaves it). On the Brick it was on: pings took 3 ms at best, 63 on average and 314 at worst, because the radio dozes between the access point's beacons, so Link beats from an XDJ arrived late by a different amount each time.
 
 ### Added
