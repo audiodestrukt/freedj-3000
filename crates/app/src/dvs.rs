@@ -333,7 +333,21 @@ impl DvsInput {
         log::info!("dvs: input {name:?}, {ch} ch at {rate} Hz, record on inputs {}/{}, {}", left + 1, left + 2, fmt.label());
         let err = |e| log::warn!("dvs: input stream: {e}");
         let sh = Arc::clone(&shared);
-        let mut feed = move |data: &[f32]| decode(&mut vinyl, &sh, data, ch, left);
+        // OPENDECK_DVS_SWAP(_B)=1: the record's left and right swapped (a
+        // crossed cable plays the deck backwards).
+        let swap = layer_env("OPENDECK_DVS_SWAP", layer).is_some_and(|v| v.trim() == "1");
+        if swap { log::info!("dvs: left and right swapped (OPENDECK_DVS_SWAP)"); }
+        let mut swapped: Vec<f32> = Vec::with_capacity(if swap { 16384 } else { 0 });
+        let mut feed = move |data: &[f32]| {
+            if swap {
+                swapped.clear();
+                swapped.extend_from_slice(data);
+                swap_pair(&mut swapped, ch, left);
+                decode(&mut vinyl, &sh, &swapped, ch, left);
+            } else {
+                decode(&mut vinyl, &sh, data, ch, left);
+            }
+        };
         let config: cpal::StreamConfig = cfg.clone().into();
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::I16 => {
@@ -357,6 +371,12 @@ fn timecode_format() -> opendeck_timecode::Format {
         Ok("cd") | Ok("CD") => opendeck_timecode::Format::SeratoCd,
         _ => opendeck_timecode::Format::SeratoVinyl,
     }
+}
+
+/// Swap channels `left` and `left + 1` of every frame (interleaved, `ch`).
+fn swap_pair(data: &mut [f32], ch: usize, left: usize) {
+    if ch < 2 || left + 1 >= ch { return; }
+    for f in data.chunks_exact_mut(ch) { f.swap(left, left + 1); }
 }
 
 /// One block of the input (interleaved, `ch` channels, the record on
@@ -455,6 +475,22 @@ mod tests {
 
     /// Two turntables into one 4-input interface: deck A reads 1/2 and
     /// deck B 3/4 with nothing set; a setting wins; a 2-input card is 1/2 for all.
+    /// A crossed cable: swapping the pair turns a backwards record forwards.
+    #[test]
+    fn a_swapped_pair_plays_forwards() {
+        use opendeck_timecode::{decoder::synth::Signal, vinyl::START_MS, Format, Vinyl};
+        let mut sig = Signal::new(Format::SeratoVinyl, SR, START_MS as f64 + 10_000.0);
+        let mut buf = Vec::new();
+        sig.render(1.0, SR as usize * 2, &mut buf);               // 2 s forward
+        let mut crossed: Vec<f32> = buf.iter().map(|&v| v as f32 / 32768.0).collect();
+        let speed = |data: &[f32]| { let mut v = Vinyl::new(SR, Format::SeratoVinyl); v.push_f32(data, 2, 0); v.state().speed };
+        assert!(speed(&crossed) > 0.9, "as recorded, forwards: {}", speed(&crossed));
+        swap_pair(&mut crossed, 2, 0);                            // the cable crossed
+        assert!(speed(&crossed) < -0.9, "crossed, backwards: {}", speed(&crossed));
+        swap_pair(&mut crossed, 2, 0);                            // OPENDECK_DVS_SWAP=1
+        assert!(speed(&crossed) > 0.9, "swapped back, forwards: {}", speed(&crossed));
+    }
+
     #[test]
     fn each_layer_reads_its_own_input_pair() {
         assert_eq!(input_pair(Some('A'), None, 4), 0);
