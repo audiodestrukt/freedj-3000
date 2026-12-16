@@ -61,7 +61,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 |---|---|---|
 | PLAY / CUE with hold-to-preview and back-cue, AUTO CUE (with level setting) | ✅ | All |
 | Hot cues (A–D on the XDJ screen, A–H on the CDJ-3000 faceplate), memory cues; rekordbox's hot cue colours on pads and waveforms; cues set on OpenDeck kept per track across launches (`cues.json`; the file and the stick are never written) | ✅ | All |
-| Loops: manual IN / OUT (IN sets the cue point too, as IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP | ✅ | All |
+| Loops: manual IN / OUT (IN sets the cue point too, as IN/CUE), RELOOP / EXIT, beat loops 1/2–16, BEAT JUMP; keyboard 1 / 2 / 3 / 4 (IN, OUT, RELOOP/EXIT, 4 beats), on a handheld SELECT + L2 / R2 / Y / X | ✅ | All |
 | Direction lever: REV, SLIP REV (on the grid with QUANTIZE); BEAT JUMP and QUANTIZE values; WAVEFORM CURRENT POSITION (CENTER / LEFT) | ✅ | All |
 | QUANTIZE for cues and loops | ✅ | All |
 | SLIP mode: loops, held hot cues, VINYL scratches (the track runs on underneath and returns) | ✅ | All |

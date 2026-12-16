@@ -58,13 +58,13 @@ the panel. Four whole tracks need about 0.5 GB on a 1 GB unit.
 |---|---|---|
 | A | CUE (held = preview) | load / enter |
 | B | PLAY / PAUSE | back |
-| X | BROWSE | close BROWSE |
-| Y | SYNC | SOURCE |
+| X | BROWSE (SELECT held: 4-beat loop) | close BROWSE |
+| Y | SYNC (SELECT held: RELOOP / EXIT) | SOURCE |
 | D-pad ▲ / ▼ | tempo ±1 % | cursor |
 | D-pad ◀ / ▶ | jog nudge | back / enter |
 | L1 | multi deck: next deck (SELECT held: the one before) | |
 | R1 | BEAT JUMP ▶ (SELECT held: change the value) | |
-| L2 / R2 | memory cue CALL ◀ / ▶ | |
+| L2 / R2 | memory cue CALL ◀ / ▶ (SELECT held: LOOP IN / LOOP OUT) | |
 | L3 (click the left stick) | BEAT JUMP ◀ | |
 | R3 | zoom in (SELECT held: out) | |
 | right stick ▲ / ▼ | zoom in / out (held: steps on) | |

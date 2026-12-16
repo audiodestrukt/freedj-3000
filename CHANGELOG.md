@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Loops from a handheld's pad and the keyboard.** Loops were only on the faceplate's touch keys, so a handheld (which shows the deck's screen alone) had none. Now SELECT + L2 / R2 is LOOP IN / LOOP OUT, SELECT + Y is RELOOP / EXIT and SELECT + X a 4-beat loop (again leaves it); on a keyboard, 1 / 2 / 3 / 4.
 - **TrimUI handhelds (Brick, Smart Pro; stock firmware)** (`deploy/trimui/`). The R36's aarch64 build with its own launcher (busybox sh, TrimUI's SDL for the display, the card's `/mnt/SDCARD/Music`): two decks, both waveforms on the screen. With a 4-output USB interface (the MAYA44), deck A plays out of outputs 1-2 and deck B out of 3-4, for a real mixer: the launcher writes a 4-channel dmix so the two decks' streams share the card. `deploy/trimui/package.sh` makes the card's `Roms/` tree as a zip. Not yet run on a device.
 - **A development shell for handhelds with no SSH** (`deploy/trimui/dial.c`, `package.sh --dial <ip>`): a static binary that calls one computer back with a root shell; `deploy/r36/r36sh.py` drives it (`R36SH_GET` copies files with it where there is no bash).
 

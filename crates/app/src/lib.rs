@@ -3995,6 +3995,12 @@ impl DeckApp {
             Digit0 | Numpad0       => Some(Event::Deck(ControlEvent::TempoFader { position: 0.5 })),
             KeyK => Some(Event::Deck(ControlEvent::KeyLockToggle)),
             KeyV => Some(Event::Deck(ControlEvent::JogModeToggle)),
+            // Loops (the faceplate's LOOP IN / OUT / RELOOP/EXIT and a
+            // 4-beat loop), for a keyboard and a handheld with no faceplate.
+            Digit1 => Some(Event::Deck(ControlEvent::LoopIn)),
+            Digit2 => Some(Event::Deck(ControlEvent::LoopOut)),
+            Digit3 => Some(Event::Deck(ControlEvent::Reloop)),
+            Digit4 => Some(Event::Deck(ControlEvent::BeatLoop { beats: 4.0, held: false })),
             // Memory points: N sets one at the cue, [ / ] CALL ◀ / ▶, Delete removes.
             KeyN         => Some(Event::Deck(ControlEvent::MemoryCueSet)),
             BracketLeft  => Some(Event::Deck(ControlEvent::MemoryCueCall { next: false })),
@@ -9528,6 +9534,47 @@ mod keyboard_tests {
         fn playing(&self) -> bool { self.audio.playing.load(Ordering::Relaxed) }
         fn tempo(&self) -> f32 { f32::from_bits(self.fader_speed.load(Ordering::Relaxed)) }
         fn pad_axis_is_dead(&self, x: f32) -> bool { gamepad::dead_zone(x) == 0.0 }
+    }
+
+    /// Loops on a handheld (no faceplate): SELECT + L2 / R2 set LOOP IN /
+    /// OUT, SELECT + Y leaves and re-enters it, SELECT + X makes a 4-beat
+    /// loop; SELECT let go, the same buttons are memory CALL, SYNC, BROWSE.
+    #[test]
+    fn a_handheld_pad_sets_and_leaves_loops_with_select() {
+        use gamepad::Button as P;
+        let looping = |d: &DeckApp| d.audio.loop_active.load(Ordering::Relaxed);
+        let with_select = |d: &mut DeckApp, b: P| {
+            d.pad_input(P::Select, true);
+            d.pad_input(b, true); d.pad_input(b, false);
+            d.pad_input(P::Select, false);
+            d.flush();
+        };
+        let mut d = deck(30.0);
+        d.pad_input(P::B, true); d.pad_input(P::B, false); d.flush();
+        d.run(1.0);
+        with_select(&mut d, P::L2);
+        let start = d.at();
+        d.run(0.5);
+        with_select(&mut d, P::R2);
+        let out = d.at();
+        assert!(looping(&d), "SELECT + L2, SELECT + R2 = a loop");
+        d.run(1.5);
+        assert!(d.at() >= start - 0.05 && d.at() <= out + 0.05, "looping {start:.2}..{out:.2}, at {:.2}", d.at());
+        with_select(&mut d, P::Y);
+        assert!(!looping(&d), "SELECT + Y = EXIT");
+        with_select(&mut d, P::Y);
+        assert!(looping(&d), "SELECT + Y again = RELOOP");
+        with_select(&mut d, P::Y);
+        with_select(&mut d, P::X);
+        assert!(looping(&d), "SELECT + X = a 4-beat loop");
+        let s = d.audio.loop_start.load(Ordering::Relaxed) as f64 / (SR as f64 * 2.0);
+        let e = d.audio.loop_end.load(Ordering::Relaxed) as f64 / (SR as f64 * 2.0);
+        assert!((e - s - 2.0).abs() < 0.01, "4 beats at 120 BPM: {s:.3}..{e:.3}");
+        with_select(&mut d, P::X);
+        assert!(!looping(&d), "SELECT + X again leaves it");
+        // Without SELECT, X is still BROWSE.
+        d.pad_input(P::X, true); d.pad_input(P::X, false); d.flush();
+        assert_eq!(d.screen_mode, ScreenMode::Browse);
     }
 
     /// The handheld's buttons, end to end: B plays and pauses, A is the

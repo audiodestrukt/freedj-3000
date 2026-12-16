@@ -414,6 +414,7 @@ The keyboard stands in for the deck's buttons on a desktop.
 | `R` · hold `Shift`+`R` | REV: reverse play on / off · SLIP REV (reverse while held, then on where forward play would be) |
 | `W` / `E` · `Shift`+`W` / `E` | BEAT JUMP ◀ / ▶ · the jump value down / up (CALL/DELETE + BEAT JUMP) |
 | `N` · `[` / `]` · `Delete` | Memory cue: set · CALL previous / next · delete |
+| `1` / `2` · `3` · `4` | LOOP IN / LOOP OUT · RELOOP / EXIT · 4-beat loop (again leaves it) |
 | `A` | GRID ADJUST (the arrows then move the grid) |
 | `Z` / `X` | Zoom the enlarged waveform in / out |
 | `C` | Waveform colour: RGB → 3 BAND → BLUE |

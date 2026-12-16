@@ -29,7 +29,10 @@ folder) with a dmix of all four outputs, `opendeck4`, and both decks play
 into it (`--audio-channels 1-2`, `--audio-channels-b 3-4`). Without one,
 both decks play out of the built-in output.
 
-The pad: TrimUI's input daemon presents it as an Xbox 360 controller.
+The pad: TrimUI's input daemon presents it as an Xbox 360 controller; the
+buttons are the R36's (deploy/r36/README.md): START = MENU (DVS is there),
+SELECT + START quits, L1 flips decks, and loops are SELECT + L2 / R2 (LOOP
+IN / OUT), SELECT + Y (RELOOP / EXIT), SELECT + X (a 4-beat loop).
 The display: TrimUI's own SDL in `/usr/trimui/lib` (it has the display
 driver); the bundled glibc and SDL in `lib/` are a fallback only.
 
