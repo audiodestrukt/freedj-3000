@@ -6881,10 +6881,11 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     if let Ok(v) = std::env::var("OPENDECK_DVS") {
         if let Some(m) = dvs::DvsMode::ALL.iter().find(|m| m.label().eq_ignore_ascii_case(&v)) { app.settings.dvs = *m; }
     }
-    app.apply_dvs();
     app.follow = cfg.follow;
     app.flip_view = FlipView::chosen(cfg.flip_view);
     app.layer_letter = cfg.layer.map(|l| letter(l as usize));
+    // After the layer is known: DVS picks its input pair by it (B = 3/4).
+    app.apply_dvs();
     if let Some(p) = cfg.follow { log::info!("follow: mirroring Link player {p}"); }
     app.display = cfg.host.as_ref().and_then(|h| h.display.clone());
     if app.display.is_some() { app.faceplate = false; }   // the host shows the screen; its panel has the controls
