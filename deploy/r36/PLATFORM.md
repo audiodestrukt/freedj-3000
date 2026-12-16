@@ -257,3 +257,25 @@ What suspends it is TrimUI's `keymon`: after `dimtime` (`/mnt/UDISK/system.json`
 `echo mem > /sys/power/state`. A set run from a turntable or SYNC presses no
 buttons. keymon skips this while `/tmp/stay_awake` exists, so the launcher
 creates it for the run and removes it after (only if it made it).
+
+### SYNC against an XDJ-1000MK2 (factory firmware), 2026-12-16
+
+The Brick following a wired XDJ over Wi-Fi (power save off), R3 short, the
+deck's own per-beat phase log (`RUST_LOG=info,opendeck_app::prodj=debug`,
+"ProDJ sync: beat phase"), same track on both, XDJ at +1.75 %, 282 beats:
+
+| | |
+|---|---|
+| between dropouts | median 2.3 ms, 90 % within 6.1 ms; beat-to-beat step ~3 ms (packet jitter, no slide) |
+| after each underrun | 16-19 ms behind (82 ms at the start of play), pulled back in 4-7 beats |
+| underruns | 4 in 3 min with the default 93 ms ring |
+
+The slide-and-correct after each underrun is the "sawtooth" heard against
+the XDJ. Each one came with the output asking for 4 064 frames at once
+(ALSA after a late wake), more than the default ring had ready: the Pi's
+bug (`docs/bugfixes/pi-usb-audio-dropouts.md`), the same cure, a longer
+ring (`OPENDECK_RING_MS=160`, set by the launcher).
+
+Recording both decks on the MAYA does not work with a loud track: the XDJ's
+fixed line out clipped 24-38 % of the samples. `tools/deckbench/remote_deck.py`
+measures a click track on the Brick against the XDJ's beat packets instead.
