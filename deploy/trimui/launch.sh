@@ -109,6 +109,7 @@ if [ -n "$card" ]; then
 pcm.opendeck4 {
     type plug
     slave.pcm "opendeck4mix"
+    route_policy copy    # a 2-channel stream (deck A) stays on 1-2, never doubled onto 3-4
     hint { show on description "OpenDeck: card $card, outputs 1-4" }
 }
 pcm.opendeck4mix {
