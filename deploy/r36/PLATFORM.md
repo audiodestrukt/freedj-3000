@@ -174,3 +174,80 @@ In `ports/opendeck/`, every launch:
   cached peer texture: 12.6 %.
 - Loading two tracks takes ~2 cores for a while (decode + analysis) and
   starved the audio thread (dropouts). Open: run the loader at low priority.
+
+## Measurements: TrimUI Brick (the same aarch64 build), 2026-12-16
+
+The Brick (Allwinner A133P, 4 × Cortex-A53 up to 2.0 GHz, `ondemand`
+governor idling at 600 MHz, 1 GB) runs this port's binary with its own
+launcher (`deploy/trimui/`). About a Pi 3; roughly half a Pi 4 per core.
+
+### Key lock, CPU per deck
+
+`rt_budget` (`crates/app/examples/rt_budget.rs`, cross-built with
+`deploy/pi/cross/build.sh r36 --example rt_budget`), a 44.1 kHz breaks
+track, one deck at +8 %, one thread. Load = CPU seconds per second of
+audio (1.0 = one whole core):
+
+| Engine (`OPENDECK_STRETCH`) | Load | Real time |
+|---|---|---|
+| `wsola` | 0.012 | yes |
+| `bungee` | 0.107 | yes |
+| `r2` (Rubber Band R2) | 0.381 | yes |
+| `r3-short` (R3, short window) | 0.355 | yes: **the Brick's default** |
+| `rubberband` (R3) | 1.262 | **no** |
+
+Each deck runs its stretcher on its own thread, so two decks on R3 short
+take ~0.7 of the four cores. Full R3 cannot run even one deck.
+
+### Key lock, beat placement
+
+The deck's click test (`audio::heard_accounting_tests`, run per engine with
+`OPENDECK_STRETCH=<engine>`, on a desktop: placement is the engine's, not
+the CPU's): how far each click comes out from where the deck says it is, at
++5 %. One click near −10 ms in every engine is the test's own straddle.
+
+| Engine | Clicks at +5 % |
+|---|---|
+| R3 | +0.2..+0.3 ms |
+| R3 short | −0.5..−0.6 ms, spread 0.05 |
+| Bungee | 0.0..+0.1 ms |
+| WSOLA | ±0.7 ms, a slow sawtooth over ~2 s |
+| R2 | 0 to −10 ms, irregular: not for SYNC |
+
+### Wi-Fi: Link beat delivery
+
+200 pings from a wired desktop to the Brick (2.4 GHz, −39 dBm, 121 Mbit/s;
+the Brick also runs a hotspot, `wlan1`, on the same radio):
+
+| `iw dev wlan0 ... power_save` | median | p90 | p99 | mean | max |
+|---|---|---|---|---|---|
+| on (TrimUI's default) | 36 ms | 195 ms | 243 ms | 71 ms | 327 ms |
+| off (the launcher sets it) | 3.9 ms | 10.8 ms | 111 ms | 8.3 ms | 115 ms |
+
+Beat packets carry no send time, so every ms of that is timing error a
+synced deck has to filter out. The launcher turns power save off while the
+deck runs, again every 30 s (a reconnect turns it back on), and restores it
+on quit (`OPENDECK_WIFI_POWERSAVE=keep` leaves it). A USB-ethernet dongle is
+better still.
+
+The follower's beat filter (`MasterBeats`) in the Wi-Fi test model
+(20 ms + 0..40 ms jitter + 102 ms beacon bursts), a master wobbling ±0.4 %
+as a DVS record does: raw arrivals ~92 ms late, wandering 131 ms; filtered
+before the fix (it started over on every 0.05 % tempo change) ~80 ms late,
+wandering 130; after, ~27 ms late, wandering 11.
+
+### Running load
+
+From the deck's own CPU meter, two decks, WSOLA, before R3 short:
+- the main thread (drawing the screen) 60-80 % of a core while playing;
+- the ALSA output callback ~35 % (the plug's format conversion and the
+  4-channel dmix both run in it);
+- the DVS input ~2 %.
+The screen managed 11-20 fps: the governor sat at 600 MHz-1.2 GHz.
+
+### Sleep
+
+The Brick suspends with the deck running (an 8-hour gap in one log); on
+wake every ALSA stream fails (`POLLERR`) and Wi-Fi is gone, which looks like
+"drops off the network". Its DHCP address can change on the way back
+(.59 → .55 here): find it by MAC (`ip neigh`).

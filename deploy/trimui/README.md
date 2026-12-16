@@ -44,7 +44,9 @@ driver); the bundled glibc and SDL in `lib/` are a fallback only.
 Key lock runs Rubber Band R3 with its short window (`r3-short`). Measured
 on a Brick, one deck at +8 %: WSOLA 0.012 of a core, Bungee 0.11, R2 0.38,
 R3 short 0.36, full R3 1.26 (too slow). `bungee` and `wsola` are the
-lighter choices.
+lighter choices. All the Brick's measurements (CPU per engine, beat placement,
+Wi-Fi delivery with power save on and off, running load):
+`deploy/r36/PLATFORM.md`, "Measurements: TrimUI Brick".
 
 Wi-Fi power save is turned off while the deck runs and put back after:
 with it on, the Brick's radio dozes between beacons and Link beats arrive
