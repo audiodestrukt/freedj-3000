@@ -26,6 +26,7 @@ mod browser;
 mod dbsession;
 mod framehost;
 mod gamepad;
+mod evdev_keys;
 mod follow;
 pub mod chrome;
 mod cpumeter;

@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **The TrimUI Brick's green buttons are LOOP IN / LOOP OUT.** They send F1 / F2 on the pad's own device, which SDL opens as a game controller only, so they never arrived. `OPENDECK_EVDEV_KEYS="<device name>:<code>=<action>,…"` reads such keys straight from the Linux input device (actions `loop_in`, `loop_out`, `reloop`, `loop4`); the TrimUI launcher sets the green pair.
 - **DVS on both decks of a dual deck.** Each layer reads its own input pair: deck A inputs 1/2, deck B 3/4 on a 4-input interface (`OPENDECK_DVS_INPUTS_B`, `OPENDECK_DVS_DEVICE_B` to change B; the plain names stay deck A's). Before, both layers read 1/2, and on a bare ALSA device the second could not open the input at all. The TrimUI launcher shares the interface's inputs between the decks through a dsnoop (`opendeck4in`).
 - **`OPENDECK_DVS_SWAP=1` (`_B` for deck B): a record whose left and right are crossed** (a cable, or an interface's input order) plays forwards instead of backwards.
 - **Loops from a handheld's pad and the keyboard.** Loops were only on the faceplate's touch keys, so a handheld (which shows the deck's screen alone) had none. Now SELECT + L2 / R2 is LOOP IN / LOOP OUT, SELECT + Y is RELOOP / EXIT and SELECT + X a 4-beat loop (again leaves it); on a keyboard, 1 / 2 / 3 / 4.

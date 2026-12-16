@@ -76,6 +76,9 @@ export OPENDECK_SAMPLE_RATE=48000         # the codec and the MAYA44 both run at
 export OPENDECK_LINK_SEND=1
 export OPENDECK_AUTOPLAY=0
 export OPENDECK_FLIP_VIEW=waveforms       # both decks' waveforms on the screen
+# The two green buttons (F1 / F2 on the pad's device, which SDL never
+# reports): LOOP IN / LOOP OUT on the deck in front.
+export OPENDECK_EVDEV_KEYS="${OPENDECK_EVDEV_KEYS:-TRIMUI Player1:59=loop_in,60=loop_out}"
 for m in /mnt/SDCARD/Music /mnt/SDCARD/music "$GAMEDIR/music"; do
   [ -d "$m" ] && [ -n "$(ls "$m" 2>/dev/null)" ] && { export OPENDECK_MUSIC="$m"; break; }
 done

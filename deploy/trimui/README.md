@@ -31,8 +31,10 @@ both decks play out of the built-in output.
 
 The pad: TrimUI's input daemon presents it as an Xbox 360 controller; the
 buttons are the R36's (deploy/r36/README.md): START = MENU (DVS is there),
-SELECT + START quits, L1 flips decks, and loops are SELECT + L2 / R2 (LOOP
-IN / OUT), SELECT + Y (RELOOP / EXIT), SELECT + X (a 4-beat loop).
+SELECT (the middle gray button) + START quits, L1 flips decks. Loops: the
+two green buttons are LOOP IN / LOOP OUT (read from the input device
+directly, `OPENDECK_EVDEV_KEYS`: SDL never reports them), and SELECT + L2 /
+R2 (LOOP IN / OUT), SELECT + Y (RELOOP / EXIT), SELECT + X (a 4-beat loop).
 The display: TrimUI's own SDL in `/usr/trimui/lib` (it has the display
 driver); the bundled glibc and SDL in `lib/` are a fallback only.
 
