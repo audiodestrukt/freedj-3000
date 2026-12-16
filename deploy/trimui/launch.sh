@@ -9,7 +9,7 @@
 # diag.txt (the board, its libraries, sound cards, pad) and log.txt (the
 # deck's log) here, so a failed start can be read back off the card.
 #
-# settings.env (one OPENDECK_* line each) overrides anything below, e.g.
+# settings.env (one OPENDECK_* line each, paths in quotes) overrides anything below, e.g.
 #   OPENDECK_DECKS=1                 one deck
 #   OPENDECK_OUT_DEVICE=MAYA         the 4-output interface, by part of its name
 #   OPENDECK_STRETCH=bungee          a better stretcher, if the CPU allows
@@ -82,7 +82,11 @@ for m in /mnt/SDCARD/Music /mnt/SDCARD/music "$GAMEDIR/music"; do
 done
 [ -n "$OPENDECK_MUSIC" ] || export OPENDECK_MUSIC="$GAMEDIR/music"
 [ -f controllers.toml ] && export OPENDECK_CONTROLLERS="$GAMEDIR/controllers.toml"
-if [ -f settings.env ]; then
+# A line the shell can't read (an unquoted path with spaces or brackets)
+# would end this script here: check it first, and skip the file if it is bad.
+if [ -f settings.env ] && ! sh -n settings.env 2>>diag.txt; then
+  echo "-- settings.env NOT USED: a line in it is not valid sh (quote paths with spaces)" >> diag.txt
+elif [ -f settings.env ]; then
   set -a; . ./settings.env; set +a
   echo "-- settings.env: $(grep -v '^#' settings.env | grep . | tr '\n' ' ')" >> diag.txt
 fi
