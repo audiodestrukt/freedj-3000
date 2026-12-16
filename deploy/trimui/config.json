@@ -1,0 +1,7 @@
+{
+    "label": "OpenDeck",
+    "icon": "icon.png",
+    "iconsel": "icon.png",
+    "launch": "launch.sh",
+    "description": "CDJ-style DJ deck: two decks, Pro DJ Link"
+}

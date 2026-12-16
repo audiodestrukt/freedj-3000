@@ -1,0 +1,57 @@
+# OpenDeck on TrimUI handhelds
+
+For the TrimUI Brick (and Smart Pro) on their stock firmware: Allwinner
+A133P, four Cortex-A53s, 1024x768. Same aarch64 build as the R36
+(`deploy/pi/cross/build.sh r36`), its own launcher.
+
+## Install
+
+```sh
+deploy/pi/cross/build.sh r36
+deploy/trimui/package.sh                 # → target/trimui/opendeck-trimui.zip
+```
+
+Unzip onto the card's root (it holds `Roms/`), merging. Music goes in
+`/mnt/SDCARD/Music` (or `Roms/ports/opendeck/music`). It appears under
+Ports as OpenDeck.
+
+## What it runs
+
+Two decks (`--deck-b`), the first two tracks of the music folder on them,
+both waveforms on the screen (`OPENDECK_FLIP_VIEW=waveforms`). L1 / the
+left-stick click flips which deck the controls drive.
+
+With a 4-output USB interface whose name contains `maya` (or
+`OPENDECK_OUT_DEVICE` in `settings.env`): deck A on outputs 1-2, deck B on
+3-4, for a real mixer. Each deck opens its own stream and a bare ALSA `hw:`
+device takes only one, so `launch.sh` writes `~/.asoundrc` (in the port
+folder) with a dmix of all four outputs, `opendeck4`, and both decks play
+into it (`--audio-channels 1-2`, `--audio-channels-b 3-4`). Without one,
+both decks play out of the built-in output.
+
+The pad: TrimUI's input daemon presents it as an Xbox 360 controller.
+The display: TrimUI's own SDL in `/usr/trimui/lib` (it has the display
+driver); the bundled glibc and SDL in `lib/` are a fallback only.
+
+`settings.env`, one `OPENDECK_*` line each, overrides the launcher:
+`OPENDECK_DECKS=1`, `OPENDECK_STRETCH=bungee`, `OPENDECK_OUT_DEVICE=...`.
+
+Every launch writes `diag.txt` (board, libraries, sound cards and their
+formats, pad, network, the audio devices OpenDeck sees) and `log.txt`.
+
+## Development shell
+
+Stock TrimUI runs no SSH server. `package.sh --dial <this computer's IP>`
+adds `dial` (a static binary, `dial.c`) and `dial-hosts.txt`: every launch
+starts it, and it calls that computer on port 4448 every 3 s with a root
+shell, until the handheld reboots. On the computer:
+
+```sh
+export R36SH_HOST=<this computer's IP> R36SH_PORT=4448 R36SH_GET=/mnt/SDCARD/Roms/ports/opendeck/dial
+deploy/r36/r36sh.py 'cat /mnt/SDCARD/Roms/ports/opendeck/diag.txt'
+deploy/r36/r36sh.py --put target/r36/aarch64-unknown-linux-gnu/release/opendeck-stripped \
+    /mnt/SDCARD/Roms/ports/opendeck/opendeck
+```
+
+Whoever answers on that port gets root, so only on a trusted network, and
+never in a build for anyone else.

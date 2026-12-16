@@ -1,0 +1,181 @@
+#!/bin/sh
+# OpenDeck on a TrimUI handheld (Brick, Smart Pro; stock firmware), from
+# the Ports menu: Roms/ports/OpenDeck.sh runs this.  Two decks, the first
+# two tracks of the music folder on them; with a 4-output USB interface
+# (the MAYA44) deck A plays out of outputs 1-2 and deck B out of 3-4, for a
+# real mixer.  Without one, both play out of the built-in output.
+#
+# POSIX sh: stock TrimUI has busybox, no bash.  Every launch writes
+# diag.txt (the board, its libraries, sound cards, pad) and log.txt (the
+# deck's log) here, so a failed start can be read back off the card.
+#
+# settings.env (one OPENDECK_* line each) overrides anything below, e.g.
+#   OPENDECK_DECKS=1                 one deck
+#   OPENDECK_OUT_DEVICE=MAYA         the 4-output interface, by part of its name
+#   OPENDECK_STRETCH=bungee          a better stretcher, if the CPU allows
+
+cd "$(dirname "$0")" || exit 1
+GAMEDIR="$(pwd)"
+mkdir -p music
+
+# ── Development shell (only when dial-hosts.txt exists) ─────────────────────
+# Stock TrimUI runs no SSH server: `dial` calls out to each computer in
+# dial-hosts.txt instead (R36SH_HOST=<it> R36SH_PORT=<dial-port>
+# R36SH_GET=$GAMEDIR/dial deploy/r36/r36sh.py).  Keeps running after the
+# deck quits, until the handheld reboots.
+if [ -f dial-hosts.txt ] && [ -f dial ]; then
+  chmod +x dial 2>/dev/null
+  D=dial; ./dial 2>/dev/null; [ $? = 126 ] && { cp dial /tmp/od-dial && chmod +x /tmp/od-dial; D=/tmp/od-dial; }
+  if ! [ -f /tmp/od-dial.pid ] || ! kill -0 "$(cat /tmp/od-dial.pid)" 2>/dev/null; then
+    [ "$D" = dial ] && D="$GAMEDIR/dial"
+    "$D" "$GAMEDIR/dial-hosts.txt" "$(cat dial-port 2>/dev/null || echo 4448)" </dev/null >/dev/null 2>&1 &
+    echo $! > /tmp/od-dial.pid
+  fi
+fi
+
+# ── What this device is ─────────────────────────────────────────────────────
+{
+  echo "== $(date) =="
+  uname -a
+  cat /proc/device-tree/model 2>/dev/null; echo
+  grep -m3 -iE 'hardware|model name|^cpu part' /proc/cpuinfo
+  cat /etc/version /usr/trimui/version 2>/dev/null
+  echo "-- loader / libraries"
+  ls /lib/ld-linux* /lib64/ld-linux* /usr/lib/ld-linux* 2>/dev/null
+  (ldd --version 2>&1 || /lib/libc.so.6 2>&1) | head -1
+  ls /usr/lib/libSDL2* /usr/trimui/lib/libSDL2* 2>/dev/null
+  echo "-- display"
+  ls /dev/dri /dev/fb* /dev/mali* 2>/dev/null | tr '\n' ' '; echo
+  cat /sys/class/graphics/fb0/virtual_size 2>/dev/null
+  echo "-- sound"
+  cat /proc/asound/cards 2>/dev/null
+  for s in /proc/asound/card*/stream0; do [ -f "$s" ] && { echo "$s"; sed -n '1,25p' "$s"; }; done
+  echo "-- input"
+  grep -E '^N: ' /proc/bus/input/devices 2>/dev/null
+  echo "-- usb"
+  for d in /sys/bus/usb/devices/*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) $(cat $d/product 2>/dev/null)"; done
+  echo "-- network"
+  ip -br addr 2>/dev/null || ifconfig 2>/dev/null
+  echo "-- memory"
+  free -m 2>/dev/null
+  echo "-- shells"
+  ls -la /bin/sh /bin/bash 2>/dev/null
+} > diag.txt 2>&1
+
+# ── Settings ────────────────────────────────────────────────────────────────
+export HOME="$GAMEDIR"                    # settings, cache and ~/.asoundrc stay here
+export OPENDECK_RENDERER=sdl              # SDL's renderer on the GPU (no Vulkan)
+export OPENDECK_FULLSCREEN=1
+export OPENDECK_BARE_SCREEN=1             # the deck's screen only: the pad is the control
+export OPENDECK_HIDE_CURSOR=1
+export OPENDECK_STRETCH=wsola             # the light stretcher (four Cortex-A53s)
+export OPENDECK_DVS=off
+export OPENDECK_MLOCK=0
+export OPENDECK_IDLE_FPS=10
+export OPENDECK_LAUNCH_STREAM=1
+export OPENDECK_SAMPLE_RATE=48000         # the codec and the MAYA44 both run at 48 kHz
+export OPENDECK_LINK_SEND=1
+export OPENDECK_AUTOPLAY=0
+export OPENDECK_FLIP_VIEW=waveforms       # both decks' waveforms on the screen
+for m in /mnt/SDCARD/Music /mnt/SDCARD/music "$GAMEDIR/music"; do
+  [ -d "$m" ] && [ -n "$(ls "$m" 2>/dev/null)" ] && { export OPENDECK_MUSIC="$m"; break; }
+done
+[ -n "$OPENDECK_MUSIC" ] || export OPENDECK_MUSIC="$GAMEDIR/music"
+[ -f controllers.toml ] && export OPENDECK_CONTROLLERS="$GAMEDIR/controllers.toml"
+if [ -f settings.env ]; then
+  set -a; . ./settings.env; set +a
+  echo "-- settings.env: $(grep -v '^#' settings.env | grep . | tr '\n' ' ')" >> diag.txt
+fi
+
+# ── Two decks on one 4-output interface ─────────────────────────────────────
+# A bare ALSA hw device takes one stream, and each deck opens its own: so
+# both go through one dmix of all four outputs (~/.asoundrc, written here
+# for the card as it is numbered today), deck A on 1-2, deck B on 3-4.
+want="${OPENDECK_OUT_DEVICE:-maya}"
+card=$(grep -i "$want" /proc/asound/cards 2>/dev/null | sed -n 's/^ *\([0-9]*\) .*/\1/p' | head -1)
+DECK_AUDIO=""
+if [ -n "$card" ]; then
+  fmt=$(grep -m1 'Formats:' /proc/asound/card$card/stream0 2>/dev/null)
+  case "$fmt" in
+    *S16_LE*) f=S16_LE ;; *S24_3LE*) f=S24_3LE ;; *S32_LE*) f=S32_LE ;; *) f=S16_LE ;;
+  esac
+  cat > .asoundrc <<EOF
+# Written by launch.sh: the 4-output interface (card $card), shared by both decks.
+pcm.opendeck4 {
+    type dmix
+    ipc_key 4404
+    ipc_perm 0666
+    slave {
+        pcm "hw:$card,0"
+        channels 4
+        rate 48000
+        format $f
+        period_size 512
+        buffer_size 2048
+    }
+    hint { show on description "OpenDeck: card $card, outputs 1-4" }
+}
+EOF
+  export OPENDECK_AUDIO_DEVICE=opendeck4
+  export OPENDECK_AUDIO_CHANNELS=1-2
+  DECK_AUDIO="--audio-device-b opendeck4 --audio-channels-b 3-4"
+  echo "-- audio: card $card ($want), $f, deck A on 1-2, deck B on 3-4" >> diag.txt
+else
+  rm -f .asoundrc
+  echo "-- audio: no '$want' interface: both decks on the default output" >> diag.txt
+fi
+
+# ── Where it runs from (a FAT card may not run programs: then from /tmp) ───
+BIN="$GAMEDIR"
+chmod +x opendeck lib/ld-linux-aarch64.so.1 2>/dev/null
+LIBS="/usr/trimui/lib"                    # TrimUI's own SDL: it has the display driver
+runs() { LD_LIBRARY_PATH="$LIBS:$LD_LIBRARY_PATH" "$1/opendeck" --version >/dev/null 2>&1 ||
+         "$1/lib/ld-linux-aarch64.so.1" --library-path "$LIBS:$1/lib:$1/lib/sdl" "$1/opendeck" --version >/dev/null 2>&1; }
+if ! runs "$BIN"; then
+  BIN=/tmp/opendeck-run
+  rm -rf "$BIN"; mkdir -p "$BIN" && cp -r opendeck lib "$BIN/" && chmod +x "$BIN/opendeck" "$BIN/lib/ld-linux-aarch64.so.1"
+  echo "-- running from $BIN" >> diag.txt
+fi
+{
+  echo "-- the binary"
+  LD_LIBRARY_PATH="$LIBS:$LD_LIBRARY_PATH" "$BIN/opendeck" --version 2>&1 | head -3
+  "$BIN/lib/ld-linux-aarch64.so.1" --library-path "$LIBS:$BIN/lib:$BIN/lib/sdl" "$BIN/opendeck" --version 2>&1 | head -3
+  echo "-- audio devices"
+  LD_LIBRARY_PATH="$LIBS:$LD_LIBRARY_PATH" "$BIN/opendeck" --list-audio-devices 2>&1 | head -30
+} >> diag.txt 2>&1
+
+run() {
+  if LD_LIBRARY_PATH="$LIBS:$LD_LIBRARY_PATH" "$BIN/opendeck" --version >/dev/null 2>&1; then
+    LD_LIBRARY_PATH="$LIBS:$LD_LIBRARY_PATH" "$BIN/opendeck" "$@"
+  else
+    "$BIN/lib/ld-linux-aarch64.so.1" --library-path "$LIBS:$BIN/lib:$BIN/lib/sdl" "$BIN/opendeck" "$@"
+  fi
+}
+
+# ── Tracks: the first two in the music folder ───────────────────────────────
+list=$(find "$OPENDECK_MUSIC" -maxdepth 2 -type f \( -iname '*.mp3' -o -iname '*.flac' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.aif*' \) 2>/dev/null | sort | head -2)
+a=$(echo "$list" | sed -n 1p); b=$(echo "$list" | sed -n 2p)
+[ -n "$b" ] || b="$a"                     # one track: on both decks
+echo "-- tracks: $a | $b" >> diag.txt
+
+# ── Run: TrimUI's display driver first, then KMSDRM; GPU, then software ────
+: > log.txt
+ok=0
+for vd in auto mali KMSDRM; do
+  if [ "$vd" = auto ]; then unset SDL_VIDEODRIVER; else export SDL_VIDEODRIVER=$vd; fi
+  for rd in opengles2 software; do
+    echo "== video $vd, renderer $rd ==" >> log.txt
+    start=$(date +%s)
+    if [ -z "$a" ]; then
+      SDL_RENDER_DRIVER=$rd run >> log.txt 2>&1
+    elif [ "${OPENDECK_DECKS:-2}" = 1 ]; then
+      SDL_RENDER_DRIVER=$rd run "$a" >> log.txt 2>&1
+    else
+      # shellcheck disable=SC2086
+      SDL_RENDER_DRIVER=$rd run "$a" --deck-b "$b" $DECK_AUDIO >> log.txt 2>&1
+    fi
+    [ $(( $(date +%s) - start )) -gt 10 ] && { ok=1; break 2; }
+  done
+done
+[ $ok = 1 ] || echo "== no video driver worked: see diag.txt ==" >> log.txt
+sync
