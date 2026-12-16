@@ -125,10 +125,26 @@ pcm.opendeck4mix {
         buffer_size 2048
     }
 }
+# The inputs, shared the same way (DVS: deck A reads 1/2, deck B 3/4).
+pcm.opendeck4in {
+    type dsnoop
+    ipc_key 4405
+    ipc_perm 0666
+    slave {
+        pcm "hw:$card,0"
+        channels 4
+        rate 48000
+        format $f
+        period_size 512
+        buffer_size 2048
+    }
+    hint { show on description "OpenDeck: card $card, inputs 1-4" }
+}
 EOF
-  # DVS (MENU → DVS): the record from the same interface, inputs 1/2
-  # (OPENDECK_DVS_INPUTS=3/4 in settings.env for the other pair).
-  export OPENDECK_DVS_DEVICE="${OPENDECK_DVS_DEVICE:-front:CARD=$(sed -n "s/^ *$card \[\([^ ]*\) *\].*/\1/p" /proc/asound/cards)}"
+  # DVS (MENU → DVS, per deck): both decks read the interface's inputs
+  # through one dsnoop, deck A on 1/2 and deck B on 3/4
+  # (OPENDECK_DVS_INPUTS / OPENDECK_DVS_INPUTS_B in settings.env to change).
+  export OPENDECK_DVS_DEVICE="${OPENDECK_DVS_DEVICE:-opendeck4in}"
   export OPENDECK_AUDIO_DEVICE=opendeck4
   export OPENDECK_AUDIO_CHANNELS=1-2
   DECK_AUDIO="--audio-device-b opendeck4 --audio-channels-b 3-4"

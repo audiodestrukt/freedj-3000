@@ -287,22 +287,38 @@ pub struct DvsInput {
     pub device: String,
 }
 
-/// Which input pair carries the record (0 = inputs 1/2), from
-/// OPENDECK_DVS_INPUTS ("3/4" or "3").
-fn input_pair() -> usize {
-    std::env::var("OPENDECK_DVS_INPUTS").ok()
-        .and_then(|v| v.split(['/', '-']).next().and_then(|n| n.trim().parse::<usize>().ok()))
-        .map_or(0, |n| n.saturating_sub(1))
+/// A setting for one layer of a multi-layer deck: `OPENDECK_DVS_INPUTS_B`
+/// for layer B, else the plain name (layer A, or a deck on its own).
+fn layer_env(name: &str, layer: Option<char>) -> Option<String> {
+    layer.filter(|&c| c != 'A')
+        .and_then(|c| std::env::var(format!("{name}_{c}")).ok())
+        .or_else(|| std::env::var(name).ok())
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Which input pair carries this layer's record (0 = inputs 1/2), from
+/// OPENDECK_DVS_INPUTS ("3/4" or "3"; `_B` for layer B).  Unset, each layer
+/// takes its own pair when the input has one (A 1/2, B 3/4: two turntables
+/// into one 4-input interface), else 1/2.
+fn input_pair(layer: Option<char>, setting: Option<&str>, channels: usize) -> usize {
+    let pairs = (channels / 2).max(1);
+    match setting.and_then(|v| v.split(['/', '-']).next().and_then(|n| n.trim().parse::<usize>().ok())) {
+        Some(n) => n.saturating_sub(1),
+        None => {
+            let i = layer.map_or(0, |c| (c as usize).saturating_sub('A' as usize));
+            if i < pairs { 2 * i } else { 0 }
+        }
+    }
 }
 
 impl DvsInput {
     /// Open the input (OPENDECK_DVS_DEVICE: part of its name; else the
-    /// default) and decode it into `shared`.
-    pub fn open(shared: Arc<DvsShared>) -> anyhow::Result<DvsInput> {
+    /// default; `_B` and so on for a later layer) and decode it into `shared`.
+    pub fn open(shared: Arc<DvsShared>, layer: Option<char>) -> anyhow::Result<DvsInput> {
         use anyhow::Context;
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
-        let device = match std::env::var("OPENDECK_DVS_DEVICE") {
+        let device = match layer_env("OPENDECK_DVS_DEVICE", layer).ok_or(()) {
             Ok(want) => host.input_devices()?.find(|d| d.name().is_ok_and(|n| n.to_lowercase().contains(&want.to_lowercase())))
                 .with_context(|| format!("no input device matching {want:?}"))?,
             Err(_) => host.default_input_device().context("no audio input")?,
@@ -311,7 +327,7 @@ impl DvsInput {
         let cfg = device.default_input_config().context("input config")?;
         let ch = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;
-        let left = input_pair().min(ch.saturating_sub(2));
+        let left = input_pair(layer, layer_env("OPENDECK_DVS_INPUTS", layer).as_deref(), ch).min(ch.saturating_sub(2));
         let fmt = timecode_format();
         let mut vinyl = opendeck_timecode::Vinyl::new(rate, fmt);
         log::info!("dvs: input {name:?}, {ch} ch at {rate} Hz, record on inputs {}/{}, {}", left + 1, left + 2, fmt.label());
@@ -436,6 +452,20 @@ pub(crate) mod turntable {
 mod tests {
     use super::*;
     use super::turntable::{Turntable, SR};
+
+    /// Two turntables into one 4-input interface: deck A reads 1/2 and
+    /// deck B 3/4 with nothing set; a setting wins; a 2-input card is 1/2 for all.
+    #[test]
+    fn each_layer_reads_its_own_input_pair() {
+        assert_eq!(input_pair(Some('A'), None, 4), 0);
+        assert_eq!(input_pair(Some('B'), None, 4), 2);
+        assert_eq!(input_pair(None, None, 4), 0, "a deck on its own: 1/2");
+        assert_eq!(input_pair(Some('B'), None, 2), 0, "only one pair: 1/2");
+        assert_eq!(input_pair(Some('C'), None, 4), 0, "no third pair: 1/2");
+        assert_eq!(input_pair(Some('B'), Some("1/2"), 4), 0, "set: wins");
+        assert_eq!(input_pair(Some('A'), Some("3/4"), 4), 2);
+        assert_eq!(input_pair(Some('A'), Some("3"), 4), 2);
+    }
     use crate::audio::AudioHandle;
     use opendeck_types::time::Instant;
     use std::time::Duration;

@@ -3269,7 +3269,7 @@ impl DeckApp {
         if !self.dvs_device { return; }
         if self.dvs_input.is_none() {
             os::audio_session_input(true);
-            match dvs::DvsInput::open(Arc::clone(&self.audio.dvs)) {
+            match dvs::DvsInput::open(Arc::clone(&self.audio.dvs), self.layer_letter) {
                 Ok(i) => { log::info!("dvs: {:?} on {}", mode, i.device); self.dvs_input = Some(i); }
                 Err(e) => log::warn!("dvs: no input: {e:#}"),
             }
