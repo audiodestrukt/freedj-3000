@@ -33,6 +33,12 @@ pub const REALTIME_R3_OPTIONS: c_int =
     | OPTION_CHANNELS_TOGETHER
     | OPTION_ENGINE_FINER;
 
+/// The same without the R3 flag: Rubber Band's R2 ("Faster") engine, the
+/// one its own docs recommend for real-time on modest CPUs.  Several times
+/// cheaper than R3; still a phase vocoder (no splices), so beats keep their
+/// place.
+pub const REALTIME_R2_OPTIONS: c_int = REALTIME_R3_OPTIONS & !OPTION_ENGINE_FINER;
+
 // ── Extern declarations ─────────────────────────────────────────────────────
 
 #[link(name = "rubberband")]

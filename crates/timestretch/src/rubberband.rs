@@ -46,6 +46,8 @@ pub struct TimestretechStage {
     // Deinterleaved output scratch buffers (one per channel).
     out_bufs:        Vec<Vec<f32>>,
     out_ptrs:        Vec<*mut f32>,
+    /// R3 ("Finer"), or R2 ("Faster").
+    finer:           bool,
 }
 
 // SAFETY: same argument as RbHandle above; all raw pointers point into
@@ -54,14 +56,17 @@ unsafe impl Send for TimestretechStage {}
 
 impl TimestretechStage {
     /// Create with the R3 (Finer) engine for maximum quality.
-    pub fn new(sample_rate: u32, channels: u8) -> Self {
+    pub fn new(sample_rate: u32, channels: u8) -> Self { Self::with_engine(sample_rate, channels, true) }
+
+    /// R3 (`finer`) or R2, the cheaper engine for small CPUs.
+    pub fn with_engine(sample_rate: u32, channels: u8, finer: bool) -> Self {
         let ch = channels as usize;
 
         let state = unsafe {
             rb::rubberband_new(
                 sample_rate,
                 channels as u32,
-                rb::REALTIME_R3_OPTIONS,
+                if finer { rb::REALTIME_R3_OPTIONS } else { rb::REALTIME_R2_OPTIONS },
                 1.0, // time ratio  (1.0 = unchanged)
                 1.0, // pitch scale (1.0 = unchanged)
             )
@@ -73,7 +78,7 @@ impl TimestretechStage {
         }
 
         let latency = unsafe { rb::rubberband_get_latency(state) };
-        log::info!("Rubber Band R3 engine initialised — latency: {latency} frames");
+        log::info!("Rubber Band {} engine initialised — latency: {latency} frames", if finer { "R3" } else { "R2" });
 
         let in_bufs:  Vec<Vec<f32>> = vec![vec![0.0f32; BLOCK_FRAMES]; ch];
         let out_bufs: Vec<Vec<f32>> = vec![vec![0.0f32; BLOCK_FRAMES]; ch];
@@ -91,6 +96,7 @@ impl TimestretechStage {
             in_ptrs,
             out_bufs,
             out_ptrs,
+            finer,
         }
     }
 
@@ -160,6 +166,11 @@ impl TimestretechStage {
             self.trim_pending = rb::rubberband_get_start_delay(self.rb.state) as usize;
         }
     }
+}
+
+impl TimestretechStage {
+    /// R3, or R2.
+    pub fn finer(&self) -> bool { self.finer }
 }
 
 impl PipelineStage for TimestretechStage {

@@ -3296,6 +3296,7 @@ mod heard_accounting_tests {
         let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
         let floor = { let mut a: Vec<f32> = out.iter().map(|v| v.abs()).collect(); a.sort_by(|x, y| x.partial_cmp(y).unwrap()); a[a.len() / 2] };
         assert!(errs.len() >= 6, "{} clicks heard (peak {peak:.2}, median level {floor:.3}, {} frames)", errs.len(), out.len());
+        eprintln!("in order: {errs:.1?}");
         errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = errs[errs.len() / 2];
         // One stray either side: the two atomics are read apart, so a

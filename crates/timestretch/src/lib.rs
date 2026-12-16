@@ -45,6 +45,9 @@ pub(crate) const BLOCK_FRAMES: usize = 512;
 pub enum Engine {
     /// Rubber Band R3 ("Finer"): the reference quality, ~0.7 of a Pi 4 core.
     RubberBand,
+    /// Rubber Band R2 ("Faster"): the same library's real-time engine for
+    /// small CPUs; a phase vocoder like R3, several times cheaper.
+    RubberBandR2,
     /// Bungee Basic: adaptive phase vocoder, a fraction of R3's cost.
     Bungee,
     /// WSOLA: time-domain, the SoundTouch family; cheapest, lowest quality.
@@ -55,7 +58,7 @@ impl Engine {
     /// Whether this build has the engine: the C++ ones are not built in a
     /// browser, and Bungee only with the `bungee` feature.
     pub fn built(self) -> bool {
-        match self { Engine::RubberBand => cfg!(rubberband), Engine::Bungee => cfg!(bungee), Engine::Wsola => true }
+        match self { Engine::RubberBand | Engine::RubberBandR2 => cfg!(rubberband), Engine::Bungee => cfg!(bungee), Engine::Wsola => true }
     }
 
     /// The best engine this build has: Rubber Band, else Bungee, else WSOLA.
@@ -63,7 +66,8 @@ impl Engine {
         [Engine::RubberBand, Engine::Bungee, Engine::Wsola].into_iter().find(|e| e.built()).unwrap_or(Engine::Wsola)
     }
 
-    /// `OPENDECK_STRETCH=rubberband|rb|r3`, `bungee` or `wsola`; default the
+    /// `OPENDECK_STRETCH=rubberband|rb|r3`, `r2` (`rubberband-faster`),
+    /// `bungee` or `wsola`; default the
     /// best this build has ([`Engine::best`]).  Unknown values, and engines
     /// this build lacks, fall back to that with a warning.
     pub fn from_env() -> Engine {
@@ -71,10 +75,11 @@ impl Engine {
             None => return Engine::best(),
             Some(v) => match v.as_str() {
                 "rubberband" | "rb" | "r3" | "" => Engine::RubberBand,
+                "r2" | "rubberband-faster" | "rb2" => Engine::RubberBandR2,
                 "bungee" => Engine::Bungee,
                 "wsola" | "soundtouch" => Engine::Wsola,
                 other => {
-                    log::warn!("OPENDECK_STRETCH={other:?} unknown (rubberband|bungee|wsola); using {}", Engine::best().name());
+                    log::warn!("OPENDECK_STRETCH={other:?} unknown (rubberband|r2|bungee|wsola); using {}", Engine::best().name());
                     return Engine::best();
                 }
             },
@@ -85,7 +90,7 @@ impl Engine {
     }
 
     pub fn name(self) -> &'static str {
-        match self { Engine::RubberBand => "Rubber Band R3", Engine::Bungee => "Bungee", Engine::Wsola => "WSOLA" }
+        match self { Engine::RubberBand => "Rubber Band R3", Engine::RubberBandR2 => "Rubber Band R2", Engine::Bungee => "Bungee", Engine::Wsola => "WSOLA" }
     }
 }
 
@@ -105,6 +110,8 @@ impl Stretcher {
         match engine {
             #[cfg(rubberband)]
             Engine::RubberBand => Stretcher::RubberBand(TimestretechStage::new(sample_rate, channels)),
+            #[cfg(rubberband)]
+            Engine::RubberBandR2 => Stretcher::RubberBand(TimestretechStage::with_engine(sample_rate, channels, false)),
             #[cfg(bungee)]
             Engine::Bungee => Stretcher::Bungee(BungeeStage::new(sample_rate, channels)),
             // WSOLA, and (never chosen above) an engine not built.
@@ -123,7 +130,7 @@ impl Stretcher {
     pub fn engine(&self) -> Engine {
         match self {
             #[cfg(rubberband)]
-            Stretcher::RubberBand(_) => Engine::RubberBand,
+            Stretcher::RubberBand(s) => if s.finer() { Engine::RubberBand } else { Engine::RubberBandR2 },
             #[cfg(bungee)]
             Stretcher::Bungee(_) => Engine::Bungee,
             Stretcher::Wsola(_) => Engine::Wsola,
@@ -324,6 +331,57 @@ mod perf {
                  — either an un-optimised build or hardware slower than the Pi 5 target",
             );
         }
+    }
+
+    /// R2, the handhelds' Rubber Band: it must cost well under R3 on the
+    /// same machine (the point of it), be real-time, and keep the frame
+    /// accounting every engine keeps (output = input / speed), since SYNC
+    /// counts on it.
+    #[test]
+    fn r2_is_cheaper_than_r3_and_keeps_count() {
+        let secs = 8.0f32;
+        let audio = signal(secs);
+        let cost = |finer: bool, speed: f32| {
+            let mut stage = TimestretechStage::with_engine(SR, CH as u8, finer);
+            stage.set_speed(speed);
+            run(&mut stage, &signal(1.0));
+            run(&mut stage, &audio).as_secs_f64()
+        };
+        for speed in [1.0f32, 0.92, 1.08] {
+            let (r3, r2) = (cost(true, speed), cost(false, speed));
+            println!("r2 @ {speed:.2}x  {:.0} ms vs r3 {:.0} ms ({:.2}x)   RTF {:.4}", r2 * 1000.0, r3 * 1000.0, r3 / r2, r2 / secs as f64);
+            assert!(r2 < r3 * 0.85, "R2 {r2:.3}s is not cheaper than R3 {r3:.3}s @ {speed}");
+            assert!(r2 / (secs as f64) < 0.5, "R2 not real-time @ {speed}");
+        }
+        // Frame accounting: R2 holds back no more than R3 does.
+        let short = |finer: bool| {
+            let mut st = TimestretechStage::with_engine(SR, CH as u8, finer);
+            assert_eq!(st.finer(), finer);
+            st.set_speed(1.08);
+            let mut out = Vec::new();
+            let input = signal(4.0);
+            for c in input.chunks(BLOCK_FRAMES * CH) { st.process(c, &mut out); }
+            (input.len() / CH) as f64 / 1.08 - (out.len() / CH) as f64
+        };
+        let (s3, s2) = (short(true), short(false));
+        println!("held back at 1.08x: r3 {s3:.0} frames, r2 {s2:.0}");
+        assert!(s2 <= s3.max(0.0) + BLOCK_FRAMES as f64, "R2 holds back {s2:.0} frames, R3 {s3:.0}");
+    }
+
+    /// The tests that set OPENDECK_STRETCH, one at a time.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn opendeck_stretch_r2_picks_rubber_band_r2() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for v in ["r2", "R2", "rubberband-faster"] {
+            std::env::set_var("OPENDECK_STRETCH", v);
+            assert_eq!(Engine::from_env(), Engine::RubberBandR2, "{v}");
+            assert_eq!(Stretcher::from_env(SR, CH as u8).engine(), Engine::RubberBandR2, "{v}");
+        }
+        std::env::set_var("OPENDECK_STRETCH", "r3");
+        assert_eq!(Stretcher::from_env(SR, CH as u8).engine(), Engine::RubberBand);
+        std::env::remove_var("OPENDECK_STRETCH");
     }
 
     /// Bungee's cost next to R3's, same signal, same chunking.  Printed by
