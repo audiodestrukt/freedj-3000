@@ -12,7 +12,7 @@
 # settings.env (one OPENDECK_* line each, paths in quotes) overrides anything below, e.g.
 #   OPENDECK_DECKS=1                 one deck
 #   OPENDECK_OUT_DEVICE=MAYA         the 4-output interface, by part of its name
-#   OPENDECK_STRETCH=bungee          a better stretcher, if the CPU allows
+#   OPENDECK_STRETCH=bungee          the cheaper exact stretcher (wsola: cheapest)
 
 cd "$(dirname "$0")" || exit 1
 GAMEDIR="$(pwd)"
@@ -68,7 +68,10 @@ export OPENDECK_RENDERER=sdl              # SDL's renderer on the GPU (no Vulkan
 export OPENDECK_FULLSCREEN=1
 export OPENDECK_BARE_SCREEN=1             # the deck's screen only: the pad is the control
 export OPENDECK_HIDE_CURSOR=1
-export OPENDECK_STRETCH=wsola             # the light stretcher (four Cortex-A53s)
+# Rubber Band R3 with the short window: 0.36 of a Brick core per deck
+# (rt_budget, +8 %), beats as exact as full R3, which needs 1.26 and
+# cannot keep up.  Each deck runs on its own core.
+export OPENDECK_STRETCH=r3-short
 export OPENDECK_MLOCK=0
 export OPENDECK_IDLE_FPS=10
 export OPENDECK_LAUNCH_STREAM=1

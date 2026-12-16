@@ -17,6 +17,7 @@ setup() {
 #!/bin/sh
 case "\$1" in --version|--list-audio-devices) echo opendeck; exit 0;; esac
 cat "$work/ps" >> "$work/ran-with"
+echo "\$OPENDECK_STRETCH" > "$work/stretch"
 EOF
   # iw: power save is a file.
   cat > "$work/bin/iw" <<EOF
@@ -38,6 +39,8 @@ grep -qx on "$work/ran-with" && fail "the deck ran with power save on: $(tr '\n'
 [ "$(cat "$work/ps")" = on ] || fail "power save not put back (now $(cat "$work/ps"))"
 grep -q "wifi power save: was 'on', now off" "$work/app/diag.txt" || fail "diag.txt does not say what it did"
 echo "ok: power save off while the deck ran, back on after"
+[ "$(cat "$work/stretch")" = r3-short ] || fail "key lock: $(cat "$work/stretch"), want r3-short"
+echo "ok: key lock on Rubber Band R3 short"
 
 # A reconnect turns it back on mid-set: the launcher says off again, and
 # stops saying it once the deck has quit.
@@ -55,8 +58,10 @@ sleep 2
 echo "ok: off again after a reconnect, and left alone after the deck quit"
 
 setup
-echo 'OPENDECK_WIFI_POWERSAVE=keep' > "$work/app/settings.env"
+printf 'OPENDECK_WIFI_POWERSAVE=keep\nOPENDECK_STRETCH=bungee\n' > "$work/app/settings.env"
 PATH="$work/bin:$PATH" sh "$work/app/launch.sh" >/dev/null 2>&1 || true
 [ -s "$work/ran-with" ] || fail "the deck never ran (keep)"
 [ -s "$work/sets" ] && fail "keep: power save was changed: $(tr '\n' ' ' < "$work/sets")"
 echo "ok: OPENDECK_WIFI_POWERSAVE=keep leaves it alone"
+[ "$(cat "$work/stretch")" = bungee ] || fail "settings.env's stretcher not used: $(cat "$work/stretch")"
+echo "ok: settings.env picks the stretcher"

@@ -41,6 +41,11 @@ driver); the bundled glibc and SDL in `lib/` are a fallback only.
 `settings.env`, one `OPENDECK_*` line each, overrides the launcher:
 `OPENDECK_DECKS=1`, `OPENDECK_STRETCH=bungee`, `OPENDECK_OUT_DEVICE=...`.
 
+Key lock runs Rubber Band R3 with its short window (`r3-short`). Measured
+on a Brick, one deck at +8 %: WSOLA 0.012 of a core, Bungee 0.11, R2 0.38,
+R3 short 0.36, full R3 1.26 (too slow). `bungee` and `wsola` are the
+lighter choices.
+
 Wi-Fi power save is turned off while the deck runs and put back after:
 with it on, the Brick's radio dozes between beacons and Link beats arrive
 up to ~300 ms late, so SYNC against an XDJ wanders. `OPENDECK_WIFI_POWERSAVE=keep`
