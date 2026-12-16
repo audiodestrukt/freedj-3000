@@ -276,6 +276,13 @@ the XDJ. Each one came with the output asking for 4 064 frames at once
 bug (`docs/bugfixes/pi-usb-audio-dropouts.md`), the same cure, a longer
 ring (`OPENDECK_RING_MS=160`, set by the launcher).
 
+With the 160 ms ring (another track, XDJ at +1.75 % then +2.65 %, 303
+steady beats over 141 s): **no underrun after the start of play** (was 4 in
+3 min); median 1.9 ms, 90 % within 5.1 ms, 99 % within 9.7 ms, worst 17.6 ms,
+mean +0.06 ms, beat-to-beat step 2.3 ms. One open event: as the XDJ's pitch
+moved +1.75 → +2.65 %, the Brick read 158 ms ahead and took ~12 beats to
+come back.
+
 Recording both decks on the MAYA does not work with a loud track: the XDJ's
 fixed line out clipped 24-38 % of the samples. `tools/deckbench/remote_deck.py`
 measures a click track on the Brick against the XDJ's beat packets instead.
