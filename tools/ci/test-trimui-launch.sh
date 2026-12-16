@@ -39,6 +39,21 @@ grep -qx on "$work/ran-with" && fail "the deck ran with power save on: $(tr '\n'
 grep -q "wifi power save: was 'on', now off" "$work/app/diag.txt" || fail "diag.txt does not say what it did"
 echo "ok: power save off while the deck ran, back on after"
 
+# A reconnect turns it back on mid-set: the launcher says off again, and
+# stops saying it once the deck has quit.
+setup
+cat > "$work/app/opendeck" <<EOF
+#!/bin/sh
+case "\$1" in --version|--list-audio-devices) echo opendeck; exit 0;; esac
+echo on > "$work/ps"; sleep 3; cat "$work/ps" >> "$work/ran-with"
+EOF
+chmod +x "$work/app/opendeck"
+OPENDECK_WIFI_POWERSAVE_EVERY=1 PATH="$work/bin:$PATH" sh "$work/app/launch.sh" >/dev/null 2>&1 || true
+[ "$(head -1 "$work/ran-with")" = off ] || fail "power save left on after a reconnect: $(tr '\n' ' ' < "$work/ran-with")"
+sleep 2
+[ "$(cat "$work/ps")" = on ] || fail "still turning it off after the deck quit"
+echo "ok: off again after a reconnect, and left alone after the deck quit"
+
 setup
 echo 'OPENDECK_WIFI_POWERSAVE=keep' > "$work/app/settings.env"
 PATH="$work/bin:$PATH" sh "$work/app/launch.sh" >/dev/null 2>&1 || true

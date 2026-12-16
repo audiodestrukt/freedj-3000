@@ -204,6 +204,10 @@ if [ "${OPENDECK_WIFI_POWERSAVE:-off}" != keep ] && command -v iw >/dev/null 2>&
   ps_was=$(iw dev wlan0 get power_save 2>/dev/null | sed -n 's/.*: *//p')
   iw dev wlan0 set power_save off 2>>diag.txt
   echo "-- wifi power save: was '${ps_was:-?}', now $(iw dev wlan0 get power_save 2>/dev/null | sed -n 's/.*: *//p')" >> diag.txt
+  # A reconnect (the Brick wakes, the access point changes) can turn it
+  # back on: say it again every 30 s while the deck runs.
+  ( while sleep "${OPENDECK_WIFI_POWERSAVE_EVERY:-30}"; do iw dev wlan0 set power_save off 2>/dev/null; done ) &
+  ps_loop=$!
 fi
 
 # ── Run: TrimUI's display driver first, then KMSDRM; GPU, then software ────
@@ -226,5 +230,6 @@ for vd in auto mali KMSDRM; do
   done
 done
 [ $ok = 1 ] || echo "== no video driver worked: see diag.txt ==" >> log.txt
+[ -n "${ps_loop:-}" ] && kill "$ps_loop" 2>/dev/null
 [ "$ps_was" = on ] && iw dev wlan0 set power_save on 2>/dev/null
 sync
