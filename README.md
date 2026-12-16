@@ -490,6 +490,10 @@ of a core). `OPENDECK_STRETCH=bungee` switches to [Bungee](https://github.com/ku
 cost. `OPENDECK_STRETCH=wsola` is the engine for boards that cannot afford
 either: a time-domain WSOLA (the SoundTouch family old Mixxx used), pure
 Rust, a sixth of Bungee again, with that family's sound at large ratios.
+`OPENDECK_STRETCH=r3-short` is R3 with its short window: R3's engine at
+about half the cost and lower latency, with beats as exact as R3's (0.5 ms,
+no wobble). It is the one for handhelds: full R3 needs 1.31 of a TrimUI
+Brick core per deck and cannot keep up there.
 `OPENDECK_STRETCH=r2` is Rubber Band's older real-time engine, about half
 R3's cost, but it places beats less exactly (a click can come out up to
 ~10 ms off where R3 and Bungee hold 0.3 ms), so it is not the one for SYNC.

@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **`OPENDECK_STRETCH=r3-short`: Rubber Band R3 with its short window, R3 for small CPUs.** About 2.1-2.2x cheaper than R3 on a desktop, holds back less audio, and places beats as exactly (every click 0.5 ms from the deck's position at +5 %, spread 0.05 ms). Measured on a TrimUI Brick, one deck at +8 %: WSOLA 0.012 of a core, Bungee 0.11, R2 0.37, R3 1.31 (not real time); R3 short is next to measure there.
 - **`OPENDECK_STRETCH=r2`: Rubber Band's R2 ("Faster") engine.** About half of R3's cost on a desktop (1.7-2.4x cheaper). Measured through the deck's click test at +5 %: R3 and Bungee put every click within 0.3 ms of where the deck says it is, WSOLA within ±0.7 ms, R2 up to ~10 ms off, so for SYNC on a small CPU Bungee is the choice and R2 is there to listen to.
 
 ### Fixed
