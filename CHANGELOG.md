@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **SYNC to a master whose tempo moves keeps its clean beat timing on Wi-Fi.** The earliest-arrival window (1.0.1) started over whenever the master's tempo changed by more than 0.05 %, and a DVS record, a pitch ride or a fader that never sits still changes it nearly every beat, so the synced deck went back to chasing raw arrivals. Each remembered beat is now carried forward through the tempo of every beat in between; only a step of more than 4 % (a new track) starts over. Through the Wi-Fi test model with a master wobbling ±0.4 %: from ~80 ms late, wandering over 130 ms, to ~27 ms late, wandering 11 ms.
+- **The TrimUI launcher turns Wi-Fi power save off while the deck runs** (and puts it back after; `OPENDECK_WIFI_POWERSAVE=keep` leaves it). On the Brick it was on: pings took 3 ms at best, 63 on average and 314 at worst, because the radio dozes between the access point's beacons, so Link beats from an XDJ arrived late by a different amount each time.
+
 ### Added
 - **The TrimUI Brick's green buttons are LOOP IN / LOOP OUT.** They send F1 / F2 on the pad's own device, which SDL opens as a game controller only, so they never arrived. `OPENDECK_EVDEV_KEYS="<device name>:<code>=<action>,…"` reads such keys straight from the Linux input device (actions `loop_in`, `loop_out`, `reloop`, `loop4`); the TrimUI launcher sets the green pair.
 - **DVS on both decks of a dual deck.** Each layer reads its own input pair: deck A inputs 1/2, deck B 3/4 on a 4-input interface (`OPENDECK_DVS_INPUTS_B`, `OPENDECK_DVS_DEVICE_B` to change B; the plain names stay deck A's). Before, both layers read 1/2, and on a bare ALSA device the second could not open the input at all. The TrimUI launcher shares the interface's inputs between the decks through a dsnoop (`opendeck4in`).

@@ -41,6 +41,11 @@ driver); the bundled glibc and SDL in `lib/` are a fallback only.
 `settings.env`, one `OPENDECK_*` line each, overrides the launcher:
 `OPENDECK_DECKS=1`, `OPENDECK_STRETCH=bungee`, `OPENDECK_OUT_DEVICE=...`.
 
+Wi-Fi power save is turned off while the deck runs and put back after:
+with it on, the Brick's radio dozes between beacons and Link beats arrive
+up to ~300 ms late, so SYNC against an XDJ wanders. `OPENDECK_WIFI_POWERSAVE=keep`
+leaves it alone. For sync, a wired USB-ethernet dongle is better still.
+
 Every launch writes `diag.txt` (board, libraries, sound cards and their
 formats, pad, network, the audio devices OpenDeck sees) and `log.txt`.
 

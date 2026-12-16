@@ -193,6 +193,19 @@ a=$(echo "$list" | sed -n 1p); b=$(echo "$list" | sed -n 2p)
 [ -n "$b" ] || b="$a"                     # one track: on both decks
 echo "-- tracks: $a | $b" >> diag.txt
 
+# ── Wi-Fi power save off while the deck runs ─────────────────────────────
+# With it on, the radio dozes between the access point's beacons and every
+# packet to the Brick waits up to ~300 ms (pinged: 3 ms best, 63 average,
+# 314 worst): Link beats arrive late by a different amount each time and a
+# synced deck wanders against the XDJ.  Put back as it was on the way out.
+# OPENDECK_WIFI_POWERSAVE=keep leaves it alone.
+ps_was=""
+if [ "${OPENDECK_WIFI_POWERSAVE:-off}" != keep ] && command -v iw >/dev/null 2>&1; then
+  ps_was=$(iw dev wlan0 get power_save 2>/dev/null | sed -n 's/.*: *//p')
+  iw dev wlan0 set power_save off 2>>diag.txt
+  echo "-- wifi power save: was '${ps_was:-?}', now $(iw dev wlan0 get power_save 2>/dev/null | sed -n 's/.*: *//p')" >> diag.txt
+fi
+
 # ── Run: TrimUI's display driver first, then KMSDRM; GPU, then software ────
 : > log.txt
 ok=0
@@ -213,4 +226,5 @@ for vd in auto mali KMSDRM; do
   done
 done
 [ $ok = 1 ] || echo "== no video driver worked: see diag.txt ==" >> log.txt
+[ "$ps_was" = on ] && iw dev wlan0 set power_save on 2>/dev/null
 sync

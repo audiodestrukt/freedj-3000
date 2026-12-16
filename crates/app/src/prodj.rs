@@ -641,16 +641,22 @@ impl PeerPhase {
 /// and on Wi-Fi by up to a beacon interval (~102 ms) while the radio dozes
 /// and the access point holds broadcasts for the next beacon.  Phase-locking
 /// to every arrival put a synced deck a mean ~75 ms late and wobbling ±10 ms
-/// (tools/deckbench/drift.py `wifi`).  The master's beats are evenly spaced,
-/// so each arrival says "the beat fell at or before this"; over the last
-/// [`MasterBeats::WINDOW`] beats, the earliest of those, carried forward a
-/// whole number of beats, is the best estimate of the latest beat.  A wired
-/// link changes nothing (every packet is about as early as any other).
+/// (tools/deckbench/drift.py `wifi`).  Each arrival says "the beat fell at
+/// or before this"; over the last [`MasterBeats::WINDOW`] beats, the
+/// earliest of those, carried forward to the latest beat, is the best
+/// estimate of when it fell.  A wired link changes nothing (every packet is
+/// about as early as any other).
+///
+/// Carried forward through the tempo of every beat in between, not one
+/// fixed tempo: a master whose tempo moves (a pitch ride, a DVS record, a
+/// fader that never sits still) keeps its window.  Starting over on every
+/// 0.05 % change, as this once did, threw a moving master's window away on
+/// nearly every beat, and the deck went back to chasing raw arrivals.
 #[derive(Default)]
 pub struct MasterBeats {
-    /// (arrival, beat count) of the recent beats; the count is ours, from
-    /// the spacing between arrivals.
-    seen: std::collections::VecDeque<(Instant, i64)>,
+    /// (arrival, the beat's place on the master's own timeline in seconds:
+    /// the sum of the beat lengths since the window began).
+    seen: std::collections::VecDeque<(Instant, f64)>,
     period_s: f64,
 }
 
@@ -659,34 +665,37 @@ impl MasterBeats {
     /// a packet early on both is rare: 16 beats left the estimate 41 ms
     /// late, 64 left 34 (the unit test's Wi-Fi model, whose own floor is
     /// 20).  Tempo drift between two clocks (tens of ppm) moves it ~1.5 ms
-    /// across the window; a tempo change starts it over.
+    /// across the window.
     pub const WINDOW: usize = 64;
+    /// A tempo step bigger than this between two beats is a new track or a
+    /// reset, not a ride: start over.
+    pub const JUMP: f64 = 0.04;
 
     /// A master beat arrived `at`, at `bpm`: when it fell (never after `at`).
     pub fn on_beat(&mut self, at: Instant, bpm: f32) -> Instant {
         if !(bpm > 20.0 && bpm < 400.0) { self.seen.clear(); return at; }
         let period = 60.0 / bpm as f64;
-        // A new tempo is a new beat spacing: the old arrivals no longer
-        // line up with it (a pitch ride starts over each step).
-        if (period - self.period_s).abs() > self.period_s * 5e-4 { self.seen.clear(); }
+        if self.period_s > 0.0 && (period - self.period_s).abs() > self.period_s * Self::JUMP { self.seen.clear(); }
+        // A beat in between ran at somewhere between the two tempos.
+        let step = if self.seen.is_empty() { period } else { 0.5 * (period + self.period_s) };
         self.period_s = period;
-        let k = match self.seen.back() {
-            None => 0,
-            Some(&(t, k)) => {
-                let beats = at.saturating_duration_since(t).as_secs_f64() / period;
+        let place = match self.seen.back() {
+            None => 0.0,
+            Some(&(t, p)) => {
+                let beats = at.saturating_duration_since(t).as_secs_f64() / step;
                 // Lost packets skip beats; more than a few seconds of
                 // silence (or a jump) starts over.
-                if beats > 8.0 || beats < 0.5 { self.seen.clear(); 0 } else { k + beats.round() as i64 }
+                if beats > 8.0 || beats < 0.5 { self.seen.clear(); 0.0 } else { p + beats.round() * step }
             }
         };
-        self.seen.push_back((at, k));
+        self.seen.push_back((at, place));
         while self.seen.len() > Self::WINDOW { self.seen.pop_front(); }
-        // The earliest any arrival puts this beat.
-        // Arrival j, carried forward (k − kj) beats, puts this beat
-        // `(at − tj) − (k − kj)·period` before `at`.
+        // The earliest any arrival puts this beat: arrival j, carried
+        // forward along the master's timeline, puts it
+        // `(at − tj) − (place − place_j)` before `at`.
         let mut early = 0.0f64;
-        for &(t, kj) in &self.seen {
-            early = early.max(at.saturating_duration_since(t).as_secs_f64() - (k - kj) as f64 * period);
+        for &(t, pj) in &self.seen {
+            early = early.max(at.saturating_duration_since(t).as_secs_f64() - (place - pj));
         }
         at.checked_sub(Duration::from_secs_f64(early.min(period / 2.0))).unwrap_or(at)
     }
@@ -2256,11 +2265,55 @@ mod claim_tests {
         assert!(span < 30.0, "cleaned beats wander {span:.1} ms (arrivals {raw_span:.1})");
         let (_, _, wired, wired_span) = run(LinkNet::new(0, 0, 0));
         assert!(wired.abs() < 0.5 && wired_span < 0.5, "on a wire: {wired:.2} ms, span {wired_span:.2}");
-        // A tempo change starts the window over, at once: no stale beats.
+        // A new track (a tempo step past JUMP) starts the window over, at
+        // once: no stale beats.
         let mut mb = MasterBeats::default();
         for k in 0..70u32 { mb.on_beat(t0 + period * k, 126.0); }
         let later = t0 + period * 70 + Duration::from_millis(30);
-        assert_eq!(mb.on_beat(later, 128.0), later, "a new tempo: the arrival as it stands");
+        assert_eq!(mb.on_beat(later, 140.0), later, "a new track: the arrival as it stands");
+    }
+
+    /// The XDJ + Brick case: a master whose tempo never sits still (a DVS
+    /// record, read every beat a little differently: here ±0.4 % of
+    /// wobble, the Brick's own log) heard over Wi-Fi.  Every beat's tempo
+    /// differs from the last by more than 0.05 %, which once started the
+    /// window over each beat, so the deck chased raw arrivals: ~90 ms late,
+    /// wandering over 100.  Carried along the master's own timeline the
+    /// window survives, and the beats come out as clean as a steady
+    /// master's.
+    #[test]
+    fn a_wobbling_master_over_wifi_keeps_its_clean_beats() {
+        let t0 = Instant::now();
+        let mut net = LinkNet::new(20, 40, 102);
+        let mut mb = MasterBeats::default();
+        let (mut raw, mut clean) = (vec![], vec![]);
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut fell = 0.0f64;
+        let mut prev_bpm = 126.0f64;
+        for k in 0..300u32 {
+            // The record's tempo: a slow sway of ±0.3 % plus ±0.1 % of reading noise.
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            let noise = (rng % 2001) as f64 / 1000.0 - 1.0;
+            let bpm = 126.0 * (1.0 + 0.003 * (k as f64 * 0.11).sin() + 0.001 * noise);
+            if k > 0 { fell += 0.5 * (60.0 / bpm + 60.0 / prev_bpm); }
+            prev_bpm = bpm;
+            let fell_d = Duration::from_secs_f64(fell);
+            let at = t0 + net.deliver_at(fell_d);
+            let got = mb.on_beat(at, bpm as f32);
+            if k >= 64 {
+                let ms = |t: Instant| (t.duration_since(t0).as_secs_f64() - fell) * 1000.0;
+                raw.push(ms(at));
+                clean.push(ms(got));
+            }
+        }
+        let span = |v: &[f64]| v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min);
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let (rm, rs, m, s) = (mean(&raw), span(&raw), mean(&clean), span(&clean));
+        eprintln!("wobbling master over wifi: arrivals {rm:.1} ms late (span {rs:.1}); cleaned {m:.1} ms (span {s:.1})");
+        assert!(rm > 50.0 && rs > 80.0, "the model is as bad as Wi-Fi");
+        assert!(m < 40.0, "cleaned beats {m:.1} ms late (arrivals {rm:.1})");
+        assert!(s < 30.0, "cleaned beats wander {s:.1} ms (arrivals {rs:.1})");
+        assert!(clean.iter().all(|&c| c >= -2.0), "never before the beat fell");
     }
 
     /// The test network's Wi-Fi model: late, jittered but in order, and in
