@@ -105,7 +105,14 @@ if [ -n "$card" ]; then
   esac
   cat > .asoundrc <<EOF
 # Written by launch.sh: the 4-output interface (card $card), shared by both decks.
+# dmix takes only the card's own format: plug in front converts (the deck
+# plays float).
 pcm.opendeck4 {
+    type plug
+    slave.pcm "opendeck4mix"
+    hint { show on description "OpenDeck: card $card, outputs 1-4" }
+}
+pcm.opendeck4mix {
     type dmix
     ipc_key 4404
     ipc_perm 0666
@@ -117,7 +124,6 @@ pcm.opendeck4 {
         period_size 512
         buffer_size 2048
     }
-    hint { show on description "OpenDeck: card $card, outputs 1-4" }
 }
 EOF
   export OPENDECK_AUDIO_DEVICE=opendeck4
