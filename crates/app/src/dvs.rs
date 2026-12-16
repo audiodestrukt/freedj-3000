@@ -338,7 +338,25 @@ impl DvsInput {
         let swap = layer_env("OPENDECK_DVS_SWAP", layer).is_some_and(|v| v.trim() == "1");
         if swap { log::info!("dvs: left and right swapped (OPENDECK_DVS_SWAP)"); }
         let mut swapped: Vec<f32> = Vec::with_capacity(if swap { 16384 } else { 0 });
+        // The input is as time-critical as the output: a late callback
+        // overruns the device and the decoder loses the record (the Brick,
+        // its CPU busy drawing, re-found the needle every few seconds).
+        // RT priority from inside cpal's thread, once, as the output does.
+        let mut rt_asked = false;
+        // Every 10 s: the frames that came in against the frames the clock
+        // says should have.  Short = the input dropped audio (overruns).
+        let mut count = (opendeck_types::time::Instant::now(), 0u64);
+        let tag = layer.map_or(String::new(), |c| format!(" {c}"));
         let mut feed = move |data: &[f32]| {
+            if !rt_asked { rt_asked = true; crate::audio::try_realtime("dvs input", 29); }
+            count.1 += (data.len() / ch.max(1)) as u64;
+            let secs = count.0.elapsed().as_secs_f64();
+            if secs >= 10.0 {
+                let pct = count.1 as f64 / (secs * rate as f64) * 100.0;
+                if pct < 99.0 { log::warn!("dvs input{tag}: {pct:.1} % of the audio arrived in {secs:.0} s: the input is dropping blocks"); }
+                else { log::info!("dvs input{tag}: {pct:.1} % of the audio arrived in {secs:.0} s"); }
+                count = (opendeck_types::time::Instant::now(), 0);
+            }
             if swap {
                 swapped.clear();
                 swapped.extend_from_slice(data);
