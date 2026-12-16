@@ -71,6 +71,12 @@ Dan's open list, newest first.  Topic lists: [TODO-cdj-3000.md](TODO-cdj-3000.md
 
 ## Link / CDJ-3000
 
+- **LINK CUE (Touch Cue / Touch Preview to the mixer's headphones).**  Not
+  built: no audio goes over Link today.  Plan and unknowns in
+  `design/link-cue.md`; first step that needs hardware is a capture of a
+  CDJ-3000 and a LINK CUE mixer (DJM-V10 / A9).  The preview voice, a local
+  cue output and the Overlink route can be built before it.
+
 - **OpenDeck as master does not appear in other players' WAVEFORM view**:
   CDJs never fetch our analysis; likely needs a rekordbox export
   (`export.pdb` + ANLZ) of our own library.  Findings:

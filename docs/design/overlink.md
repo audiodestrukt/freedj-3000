@@ -256,6 +256,16 @@ How a receiver draws a mirrored deck lives in
 
 ## 12. Open
 
+- **A preview (cue) stream from the deck:** a second stream, tagged as
+  preview, carrying the deck's Touch Cue / Touch Preview voice to
+  Overdeck's cue bus, separate from the main audio. Needs an SDP tag for
+  the stream's role and a rule for when it is silent (send nothing, or
+  silence). Plan in `link-cue.md` §4, step 4.
+- **Return audio to a deck's headphones** (§10): the cue mix from
+  Overdeck back to a deck, for a deck with its own phones out (a handheld,
+  an iPad). Same AES67 stream the other way; what latency is acceptable
+  for cueing is the question.
+
 - **What the XDJ-1000 AES67 setup sends:**
   - its channels and packet time;
   - whether it is a PTP grandmaster;

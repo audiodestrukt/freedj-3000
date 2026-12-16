@@ -69,7 +69,7 @@ exceptions:
 | ~~Slip reverse, reverse~~ done: the lever as SLIP REV / REV keys on the faceplate (and the XDJ panel's REV, `R`), reverse resolved on the audio side like a jump. The CDJ-3000 panel's lever bits are not mapped yet | all | ✓ |
 | Active loop, emergency loop, loop slip | all | M |
 | Vinyl speed adjust (touch/release) (`varispeed-engine.md`) | all | M |
-| Touch Cue on the overview | all | S |
+| Touch Cue on the overview, Touch Preview from lists: a second (preview) voice, out of a local cue output, Overlink, or LINK CUE to a DJM (`design/link-cue.md`) | all | M |
 | INFO overlay: EDIT RATING; other players' tabs are in #54 (draft) | all | S |
 | SHORTCUT screen; full UTILITY list (phase 6) | all | M |
 | ~~Waveform current position CENTER/LEFT~~ done: MENU → WAVEFORM CURRENT POSITION; LEFT puts the playhead a quarter across | all | ✓ |
