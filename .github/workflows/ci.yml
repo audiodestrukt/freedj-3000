@@ -63,6 +63,11 @@ jobs:
       - name: Check the remote-deck SYNC bench
         run: python3 -m pip install --quiet numpy && python3 tools/deckbench/remote_deck.py --selftest
 
+      # Two decks recorded together, compared click by click: an offset, a
+      # run of slipped beats and which deck moved, each read as what it is.
+      - name: Check the two-deck click bench
+        run: python3 tools/deckbench/two_deck_clicks.py --selftest
+
       # A failed TestFlight upload must not hold back the release (#84).
       - name: Check the release gates
         run: tools/ci/check-release-gates.py

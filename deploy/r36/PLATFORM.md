@@ -329,5 +329,10 @@ deck now makes the cue's sound ahead of PLAY (test
 `play_from_a_cue_is_heard_on_the_first_buffer`).
 
 Recording both decks on the MAYA does not work with a loud track: the XDJ's
-fixed line out clipped 24-38 % of the samples. `tools/deckbench/remote_deck.py`
-measures a click track on the Brick against the XDJ's beat packets instead.
+fixed line out clipped 24-38 % of the samples. A quiet click track on both
+does (`tools/deckbench/sync_track.py`, analysed and exported to the XDJ's
+stick with rekordbox): `tools/deckbench/two_deck_clicks.py` compares the two
+click by click. With every fix in, the Brick against the XDJ at +0.80 %, 5
+minutes: all 645 beats within 2.3 ms of a constant +9.5 ms, beat to beat
+0.18 ms, no underruns. The whole investigation:
+`docs/bugfixes/handheld-sync-sawtooth.md`.
