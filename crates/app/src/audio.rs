@@ -222,6 +222,85 @@ fn mirror(from: u64, at: u64, ch: usize, len: usize) -> u64 {
 }
 
 
+// ── What is decoded but not yet heard ────────────────────────────────────────
+
+/// Nanoseconds on one monotonic clock shared by the output callback and
+/// whoever reads [`InFlight`] (an epoch taken at first use).
+pub(crate) fn mono_ns() -> u64 {
+    static EPOCH: std::sync::OnceLock<opendeck_types::time::Instant> = std::sync::OnceLock::new();
+    let e = *EPOCH.get_or_init(opendeck_types::time::Instant::now);
+    opendeck_types::time::Instant::now().saturating_duration_since(e).as_nanos() as u64
+}
+
+/// Source samples decoded but not yet heard (`position` less this is the
+/// playhead), counted when the processor last ran, with the part of it the
+/// sound card still holds: that part drains at real time until the card's
+/// next callback, so a read later in the period, or while the card's
+/// thread is late, gets what is still unheard *now*.
+///
+/// It used to be one figure, the card's share taken as its lead plus half
+/// a buffer: right on average, but frozen while the output thread was late
+/// (the playhead stood still, then jumped by everything it had missed), and
+/// a late callback's lead and larger buffer read 21 ms short on the Brick
+/// (64 ↔ 43 ms): SYNC heard both as the deck slipping and nudged it.
+#[derive(Default)]
+pub struct InFlight {
+    /// Even when settled; odd while the processor writes (a seqlock).
+    seq: AtomicU64,
+    total: AtomicU64,
+    /// Of `total`, what the card holds: drains to nothing over `drain_ns`
+    /// from `at_ns`.
+    draining: AtomicU64,
+    drain_ns: AtomicU64,
+    at_ns: AtomicU64,
+}
+
+impl InFlight {
+    /// `(total, of which drained since)` as of now, in samples.
+    pub fn parts(&self) -> (u64, u64) {
+        for _ in 0..8 {
+            let s0 = self.seq.load(Ordering::Acquire);
+            if s0 & 1 == 1 { std::hint::spin_loop(); continue; }
+            let total = self.total.load(Ordering::Relaxed);
+            let draining = self.draining.load(Ordering::Relaxed);
+            let drain_ns = self.drain_ns.load(Ordering::Relaxed);
+            let at = self.at_ns.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) != s0 { continue; }
+            if draining == 0 || drain_ns == 0 { return (total, 0); }
+            let gone = mono_ns().saturating_sub(at).min(drain_ns);
+            let drained = (draining as u128 * gone as u128 / drain_ns as u128) as u64;
+            return (total, drained.min(total));
+        }
+        (self.total.load(Ordering::Relaxed), 0)
+    }
+
+    /// The last count had the card's share counting down (the output
+    /// says when its sound is heard).
+    pub fn counts_down(&self) -> bool { self.drain_ns.load(Ordering::Relaxed) > 0 }
+
+    /// Unheard samples now.  (`Ordering` for the old `AtomicU64` call sites;
+    /// it is always acquire.)
+    pub fn load(&self, _: Ordering) -> u64 {
+        let (t, d) = self.parts();
+        t - d
+    }
+
+    /// A figure with nothing draining (paused, a seek, no card latency).
+    pub fn store(&self, v: u64, _: Ordering) { self.store_draining(v, 0, 0); }
+
+    /// `total` unheard now, `draining` of it in the card, heard over the
+    /// next `drain_ns`.
+    pub fn store_draining(&self, total: u64, draining: u64, drain_ns: u64) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.total.store(total, Ordering::Relaxed);
+        self.draining.store(draining.min(total), Ordering::Relaxed);
+        self.drain_ns.store(drain_ns, Ordering::Relaxed);
+        self.at_ns.store(mono_ns(), Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+}
+
 // ── Audio integrity counters ──────────────────────────────────────────────────
 
 /// Glitch counters for the real-time path.  A performance deck must never
@@ -254,6 +333,10 @@ pub struct AudioStats {
     /// callback to its first frame heard) and its buffer, in frames.
     pub out_lead_us: AtomicU64,
     pub out_buffer_frames: AtomicU64,
+    /// When ([`mono_ns`]) the frame after the last callback's buffer, the
+    /// ring's front, is heard: lead + buffer on from that callback.  0 until
+    /// the output reports.
+    pub out_front_ns: AtomicU64,
 }
 
 /// A fixed extra output latency in ms (`OPENDECK_OUTPUT_LATENCY_MS`), on
@@ -316,7 +399,7 @@ pub struct AudioHandle {
     ///
     /// `position` is the *decoder's* cursor and runs ahead of what the listener
     /// hears by this much.  Subtract it to get the true playhead.
-    pub in_flight:   Arc<AtomicU64>,
+    pub in_flight:   Arc<InFlight>,
     /// UI → processor seek channel (source sample index, or NO_SEEK). Separate
     /// from `position` so a seek can't be clobbered by the processor's own
     /// per-block progress store and lost.
@@ -592,7 +675,7 @@ impl AudioHandle {
         let loop_active = Arc::new(AtomicBool::new(false));
         let source_consumed = Arc::new(AtomicU64::new(0));
         let drain_flag = Arc::new(AtomicBool::new(false));
-        let in_flight  = Arc::new(AtomicU64::new(0));
+        let in_flight  = Arc::new(InFlight::default());
         let seek_request = Arc::new(AtomicU64::new(NO_SEEK));
         let jump = JumpShared { request: Arc::new(AtomicI64::new(NO_JUMP)), unplayed: Arc::new(AtomicU64::new(0)),
                                relative: Arc::new(AtomicBool::new(false)),
@@ -696,7 +779,7 @@ impl AudioHandle {
     #[allow(clippy::too_many_arguments)]
     fn assemble(samples: Arc<ArcSwap<crate::pcm::Pcm>>, position: Arc<AtomicU64>, playing: Arc<AtomicBool>, proc_thread: Option<thread::Thread>,
                 speed: Arc<AtomicU32>, key_lock: Arc<AtomicBool>, key_shift: Arc<AtomicI32>, loop_start: Arc<AtomicU64>, loop_end: Arc<AtomicU64>,
-                loop_active: Arc<AtomicBool>, source_consumed: Arc<AtomicU64>, in_flight: Arc<AtomicU64>,
+                loop_active: Arc<AtomicBool>, source_consumed: Arc<AtomicU64>, in_flight: Arc<InFlight>,
                 seek_request: Arc<AtomicU64>, jump: JumpShared, scrub: ScrubShared, stems: Arc<StemControl>, stats: Arc<AudioStats>,
                 dvs: Arc<crate::dvs::DvsShared>, complete: Arc<AtomicBool>, file_sr: u32, file_ch: usize, tags: TrackTags, stream: Running,
                 processor: Option<thread::JoinHandle<()>>) -> Result<Self> {
@@ -764,7 +847,7 @@ struct DvsParts {
     shared: Arc<crate::dvs::DvsShared>,
     samples: Arc<ArcSwap<crate::pcm::Pcm>>,
     position: Arc<AtomicU64>,
-    in_flight: Arc<AtomicU64>,
+    in_flight: Arc<InFlight>,
     seek_request: Arc<AtomicU64>,
     loop_start: Arc<AtomicU64>,
     loop_end: Arc<AtomicU64>,
@@ -904,6 +987,9 @@ impl Render {
         self.stats.out_latency_frames.store(device_latency_frames(to_play_s, buffer_frames, rate), Ordering::Relaxed);
         self.stats.out_lead_us.store((to_play_s.max(0.0) * 1e6) as u64, Ordering::Relaxed);
         self.stats.out_buffer_frames.store(buffer_frames as u64, Ordering::Relaxed);
+        let lead = if to_play_s.is_finite() { to_play_s.clamp(0.0, 1.0) } else { 0.0 };
+        let ahead_ns = ((lead + buffer_frames as f64 / rate.max(1) as f64) * 1e9) as u64;
+        self.stats.out_front_ns.store(mono_ns() + ahead_ns, Ordering::Relaxed);
     }
 
     /// One buffer of output (interleaved, at the output's format), from the
@@ -1687,7 +1773,7 @@ pub(crate) struct Processor {
     key_shift:  Arc<AtomicI32>,
     lp:         LoopShared,
     drain_flag: Arc<AtomicBool>,
-    in_flight:  Arc<AtomicU64>,
+    in_flight:  Arc<InFlight>,
     seek_request: Arc<AtomicU64>,
     jump:       JumpShared,
     stems:      Arc<StemControl>,
@@ -1778,7 +1864,7 @@ impl Processor {
         key_shift:  Arc<AtomicI32>,
         lp:         LoopShared,
         drain_flag: Arc<AtomicBool>,
-        in_flight:  Arc<AtomicU64>,
+        in_flight:  Arc<InFlight>,
         seek_request: Arc<AtomicU64>,
         jump:       JumpShared,
         stems:      Arc<StemControl>,
@@ -2208,14 +2294,11 @@ impl Processor {
 
         let final_block = !looping && complete_now && if self.rev { src_end == 0 } else { src_end >= samples.len() };
 
-        // Advance the shared position so the UI/renderer sees it — unless a
-        // seek arrived during this block: then the UI already published the
-        // new spot and this store would overwrite it with the stale cursor.
+        // The shared position moves on with `in_flight`, below: published
+        // here, before the stretch, a reader in between took the new cursor
+        // with the old queue, a block (10.7 ms) ahead, about one read in 100.
         self.proc_pos = src_end as u64;
         if let Some(v) = self.turn_view.as_mut() { v.2 += src_block.len() as u64; }
-        if self.seek_request.load(Ordering::Acquire) == NO_SEEK {
-            self.position.store(shown_pos(self.proc_pos, self.turn_view), Ordering::Relaxed);
-        }
 
         // ── Update speed + key-lock mode ─────────────────────────────────────────
         // Master Tempo on (key_lock): tempo moves, pitch held (pure time-stretch).
@@ -2283,13 +2366,31 @@ impl Processor {
                        self.stats.out_lead_us.load(Ordering::Relaxed) as f64 / 1000.0,
                        self.stats.out_buffer_frames.load(Ordering::Relaxed));
         }
-        let device_frames = reported as f64 + extra_output_latency_ms() * self.sample_rate as f64 / 1000.0;
+        // What the card holds now: from when its last callback said the
+        // ring's front is heard, counting down at real time (InFlight goes
+        // on counting it down for whoever reads it later).  An output that
+        // gives no time: its averaged figure.
+        let front = self.stats.out_front_ns.load(Ordering::Relaxed);
+        let (card_frames, card_ns) = if front > 0 {
+            let ns = front.saturating_sub(mono_ns());
+            (ns as f64 * self.sample_rate as f64 / 1e9, ns)
+        } else {
+            (reported as f64, 0)
+        };
+        let fixed_frames = (extra_output_latency_ms() * self.sample_rate as f64 / 1000.0).max(-card_frames);
         // A stretcher whose sound lags its own count (Bungee: one grain hop)
         // has that much more output still to come before the held input.
         let lag_frames = self.stretcher.output_delay_frames() as f64;
         let src_frames_ahead =
-            ((ring_out_frames as f64 + lag_frames + device_frames.max(0.0)) * spd as f64) as u64 + self.held.round() as u64;
-        self.in_flight.store(src_frames_ahead * file_ch as u64, Ordering::Relaxed);
+            ((ring_out_frames as f64 + lag_frames + card_frames + fixed_frames) * spd as f64) as u64 + self.held.round() as u64;
+        let card_src = (card_frames * spd as f64) as u64;
+        self.in_flight.store_draining(src_frames_ahead * file_ch as u64, card_src * file_ch as u64, card_ns);
+        // Advance the shared position so the UI/renderer sees it — unless a
+        // seek arrived during this block: then the UI already published the
+        // new spot and this store would overwrite it with the stale cursor.
+        if self.seek_request.load(Ordering::Acquire) == NO_SEEK {
+            self.position.store(shown_pos(self.proc_pos, self.turn_view), Ordering::Relaxed);
+        }
         // A quantized turn is heard once what was read since it is all that
         // is queued: from then on the real cursor, and the new way.
         if let Some((_, _, n)) = self.turn_view {
@@ -3273,7 +3374,7 @@ mod heard_accounting_tests {
     use crate::audio_out::{AudioOut, Format, RenderSource, Running};
     use std::sync::Mutex;
 
-    type Taps = Arc<std::sync::OnceLock<(Arc<AtomicU64>, Arc<AtomicU64>)>>;
+    type Taps = Arc<std::sync::OnceLock<(Arc<AtomicU64>, Arc<InFlight>)>>;
 
     /// 10 ms buffers at real time; keeps every sample it is given, and at
     /// each callback, before it pulls, the deck's heard frame against the
@@ -3382,5 +3483,139 @@ mod heard_accounting_tests {
     fn the_heard_position_is_what_comes_out_when_synced_faster() {
         let (ms, spread) = ahead_ms(1.05);
         assert!(ms.abs() < 2.0 && spread < 3.0, "{ms:+.2} ms ahead (spread {spread:.2})");
+    }
+
+    /// The Brick's output, as ALSA's dmix runs it there: a 4 064-frame
+    /// buffer topped up 2 032 frames at a time, the callback told how long
+    /// until its first frame is heard; every `late`th wake comes when the
+    /// buffer is all but empty (0.7 ms left), and asks for the whole of it.
+    /// Records each callback (when, first output frame, lead) and keeps
+    /// the sound.
+    struct BrickOut { sr: u32, late: u32, out: Arc<Mutex<Vec<f32>>>, calls: Arc<Mutex<Vec<(u64, u64, f64)>>> }
+
+    impl AudioOut for BrickOut {
+        fn format(&self) -> Format { Format { sample_rate: self.sr, channels: 2 } }
+        fn start(self: Box<Self>, src: RenderSource) -> anyhow::Result<Running> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let sd = Arc::clone(&stop);
+            let mut fill = src.render();
+            let BrickOut { sr, late, out, calls } = *self;
+            thread::spawn(move || {
+                const BUFFER: usize = 4_064;
+                const PERIOD: usize = 2_032;
+                let mut buf = vec![0f32; BUFFER * 2];
+                let mut dry_ns = mono_ns();          // when the card runs out of sound
+                let mut done = 0u64;
+                let mut n = 0u32;
+                while !sd.load(Ordering::Relaxed) {
+                    let now = mono_ns();
+                    let lead_ns = dry_ns.saturating_sub(now);
+                    let queued = (lead_ns as f64 * sr as f64 / 1e9) as usize;
+                    let frames = BUFFER.saturating_sub(queued).max(1);
+                    let lead = lead_ns as f64 / 1e9;
+                    calls.lock().unwrap().push((now, done, lead));
+                    fill.report_latency(lead, frames, sr);
+                    fill.fill(&mut buf[..frames * 2]);
+                    out.lock().unwrap().extend(buf[..frames * 2].iter().step_by(2));
+                    done += frames as u64;
+                    dry_ns = now + lead_ns + (frames as f64 * 1e9 / sr as f64) as u64;
+                    n += 1;
+                    // Next wake: with PERIOD frames left, or (late) with 0.7 ms left.
+                    let left = if n % late == 0 { 700_000 } else { (PERIOD as f64 * 1e9 / sr as f64) as u64 };
+                    let wake = dry_ns.saturating_sub(left);
+                    let wait = wake.saturating_sub(mono_ns());
+                    if wait > 0 { thread::sleep(Duration::from_nanos(wait)); }
+                }
+            });
+            Ok(Running::stop_on_drop(stop))
+        }
+    }
+
+    /// The bug: on the Brick the output thread now and then wakes with the
+    /// card all but empty and fills all of it.  Until then the deck's
+    /// playhead stood still (nothing had left the ring) while the sound
+    /// went on, then jumped by everything it had missed, and the late
+    /// callback's shorter lead read as the card holding 21 ms less: SYNC
+    /// heard each as the deck slipping (the "64 ↔ 43 ms" in the Brick's
+    /// log) and nudged it.  Now the card's share counts down at real time:
+    /// the heard position, and Link's estimate of it, stay on the sound
+    /// through every late wake.
+    #[test]
+    fn a_late_output_thread_does_not_move_the_heard_position() {
+        let _gain = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_output_gain_db(0.0);
+        let sr = 48_000u32;
+        let every = sr as usize / 4;                       // a click each quarter second
+        let secs = 8;
+        let mut track = vec![0f32; sr as usize * secs * 2];
+        for k in (every..sr as usize * secs).step_by(every) {
+            for j in 0..96 {
+                let s = 0.9 * (j as f32 * 2_000.0 * std::f32::consts::TAU / sr as f32).sin();
+                track[(k + j) * 2] = s;
+                track[(k + j) * 2 + 1] = s;
+            }
+        }
+        let out: Arc<Mutex<Vec<f32>>> = Default::default();
+        let calls: Arc<Mutex<Vec<(u64, u64, f64)>>> = Default::default();
+        let dev = BrickOut { sr, late: 5, out: Arc::clone(&out), calls: Arc::clone(&calls) };
+        let h = AudioHandle::start(Some((track, sr, 2)), TrackTags::default(), Box::new(dev)).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        h.set_playing(true);
+        // What the deck says is heard, every millisecond: the playhead
+        // (UI, DVS, SYNC's phase) and Link's beat-clock estimate.
+        let mut said = vec![];
+        let mut est = crate::prodj::PlayheadEstimate::default();
+        let t0 = mono_ns();
+        let mut last = t0;
+        while mono_ns() - t0 < 4_500_000_000 {
+            thread::sleep(Duration::from_millis(1));
+            let now = mono_ns();
+            let pos = h.position.load(Ordering::Relaxed);
+            let (fl, drained) = h.in_flight.parts();
+            let heard = heard_sample(pos, fl - drained, false) as f64 / 2.0;
+            est.update(pos / 2, fl as f64 / 2.0, h.in_flight.counts_down().then(|| drained as f64 / 2.0), None, (now - last) as f64 * sr as f64 / 1e9, sr);
+            last = now;
+            said.push((now, heard, est.frames));
+        }
+        h.set_playing(false);
+        let out = out.lock().unwrap().clone();
+        let calls = calls.lock().unwrap().clone();
+        let late = calls.windows(2).filter(|w| w[1].2 < 0.002 && w[0].2 > 0.002).count();
+        assert!(late >= 10, "only {late} late wakes");
+        // The output frame heard at time t: from the last callback heard by then.
+        let heard_frame = |t: u64| -> Option<f64> {
+            let i = calls.partition_point(|c| c.0 + (c.2 * 1e9) as u64 <= t);
+            let c = calls.get(i.checked_sub(1)?)?;
+            let next = calls.get(i).map_or(u64::MAX, |n| n.1);
+            let f = c.1 as f64 + (t - c.0) as f64 / 1e9 * sr as f64 - c.2 * sr as f64;
+            Some(f.min(next as f64))
+        };
+        // Output frame → track frame: the clicks give the offset.
+        let mut offs = vec![];
+        let mut prev = 0usize;
+        for (i, s) in out.iter().enumerate() {
+            if s.abs() > 0.2 && i > prev + every / 2 {
+                prev = i;
+                offs.push((((i as f64) / every as f64).round() * every as f64) as i64 - i as i64);
+            }
+        }
+        assert!(offs.len() > 10, "{} clicks", offs.len());
+        offs.sort();
+        // The clicks come out where the track has them, give or take the pre-roll.
+        let off = offs[offs.len() / 2] as f64;
+        let ms = |e: f64| e / sr as f64 * 1000.0;
+        let (mut head, mut link) = (vec![], vec![]);
+        for &(t, heard, e) in said.iter().filter(|s| s.0 > t0 + 1_500_000_000) {
+            if let Some(f) = heard_frame(t) {
+                head.push(ms(heard - (f + off)).abs());
+                link.push(ms(e - (f + off)).abs());
+            }
+        }
+        for (name, v) in [("heard position", &mut head), ("Link's estimate", &mut link)] {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (p50, p99, worst) = (v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1]);
+            eprintln!("{name}: off the sound by {p50:.2} ms typically, 99 % within {p99:.2}, worst {worst:.2} ({late} late wakes)");
+            assert!(p50 < 2.0 && p99 < 4.0, "{name}: {p50:.2} ms typically, 99 % within {p99:.2}");
+        }
     }
 }

@@ -134,7 +134,7 @@ pub(crate) struct DvsRender {
     pub shared: Arc<DvsShared>,
     pub samples: Arc<ArcSwap<crate::pcm::Pcm>>,
     pub position: Arc<AtomicU64>,
-    pub in_flight: Arc<AtomicU64>,
+    pub in_flight: Arc<crate::audio::InFlight>,
     /// The deck reads backwards (reverse play).
     pub reading_rev: Arc<AtomicBool>,
     pub seek_request: Arc<AtomicU64>,

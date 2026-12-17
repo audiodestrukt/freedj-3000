@@ -9167,7 +9167,7 @@ mod deck_tests {
             let fl = d.audio.in_flight.load(Ordering::Relaxed);
             let step = last.elapsed().as_secs_f64() * SR as f64;
             last = Instant::now();
-            est.update(raw / 2, fl as f64 / 2.0, lp, step, SR);
+            est.update(raw / 2, fl as f64 / 2.0, None, lp, step, SR);
             let sample = audio::heard_sample_in(raw, fl, false, Some((ls, le)));
             let readings = [d.heard_pos(raw, fl) / 2.0, est.frames, sample as f64 / 2.0];
             for (i, f) in readings.iter().enumerate() {

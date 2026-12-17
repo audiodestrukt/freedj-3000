@@ -425,11 +425,24 @@ impl PlayheadEstimate {
         }
     }
 
-    /// One tick: decoder cursor `pos` and `in_flight` (frames), the loop
-    /// `[start, end)` if one runs, `step` frames of play since the last tick.
-    /// True when the estimate went round the loop.
-    pub fn update(&mut self, pos: u64, in_flight: f64, lp: Option<(u64, u64)>, step: f64, sr: u32) -> bool {
-        self.ahead_avg += (in_flight - self.ahead_avg) * 0.005;
+    /// One tick: decoder cursor `pos` and `in_flight` (frames) as the
+    /// processor last counted it, the loop `[start, end)` if one runs,
+    /// `step` frames of play since the last tick.  True when the estimate
+    /// went round the loop.
+    ///
+    /// `drained`: of `in_flight`, what has been heard since, when the
+    /// output says when its sound is heard ([`crate::audio::InFlight`]
+    /// counts the card's share down at real time).  Then `pos − in_flight
+    /// + drained` is what is heard, to a fraction of a millisecond, and is
+    /// taken as it is.  Without it (`None`), `in_flight` steps with every
+    /// callback and is low-passed.  Low-passed with a card that reports,
+    /// the reference stood still while the output thread was late (85 ms
+    /// on the Brick), then jumped, and SYNC heard the deck slip.
+    pub fn update(&mut self, pos: u64, in_flight: f64, drained: Option<f64>, lp: Option<(u64, u64)>, step: f64, sr: u32) -> bool {
+        match drained {
+            Some(d) => self.ahead_avg = in_flight - d,
+            None => self.ahead_avg += (in_flight - self.ahead_avg) * 0.005,
+        }
         let lp = lp.filter(|(a, b)| b > a);
         let mut reference = pos as f64 - self.ahead_avg;
         if let Some((a, b)) = lp {
@@ -485,8 +498,8 @@ impl BeatClock {
     /// `rate` frames a second.  Returns the seconds to the next beat line
     /// (the caller spins to it when it is under 1.5 ms, then passes the
     /// frames it moved to [`finish`](Self::finish)).
-    pub fn tick(&mut self, grid: &BeatGrid, sr: u32, pos: u64, in_flight: f64, lp: Option<(u64, u64)>, step: f64, rate: f64) -> f64 {
-        self.wrapped = self.est.update(pos, in_flight, lp, step, sr);
+    pub fn tick(&mut self, grid: &BeatGrid, sr: u32, pos: u64, in_flight: f64, drained: Option<f64>, lp: Option<(u64, u64)>, step: f64, rate: f64) -> f64 {
+        self.wrapped = self.est.update(pos, in_flight, drained, lp, step, sr);
         let at = self.est.frames.max(0.0) as u64;
         let period = grid.samples_per_beat_at(at, sr);
         let beat_f = grid.beat_at_sample(at, sr);
@@ -525,7 +538,7 @@ pub struct SenderState {
     /// can enable sending (you can't lead without sending). Off = pure follower.
     pub send_full:   Arc<AtomicBool>,
     pub position:    Arc<AtomicU64>,   // decoder cursor, interleaved samples
-    pub in_flight:   Arc<AtomicU64>,   // samples decoded but not yet audible
+    pub in_flight:   Arc<crate::audio::InFlight>,   // samples decoded but not yet audible
     /// The deck reads backwards (reverse play): what is heard lies after
     /// the cursor, and no beats go out (see the sender loop).
     pub reverse:     Arc<AtomicBool>,
@@ -1932,8 +1945,10 @@ impl ProDjSender {
                             let ch = st.channels.max(1) as u64;
                             let lp = st.loop_active.load(Ordering::Relaxed).then(|| (
                                 st.loop_start.load(Ordering::Relaxed) / ch, st.loop_end.load(Ordering::Relaxed) / ch));
+                            let (fl, drained) = st.in_flight.parts();
+                            let drained = st.in_flight.counts_down().then(|| drained as f64 / ch as f64);
                             let to_next = clock.tick(grid, st.sample_rate, st.position.load(Ordering::Relaxed) / ch,
-                                                     st.in_flight.load(Ordering::Relaxed) as f64 / ch as f64, lp, dt * rate, rate);
+                                                     fl as f64 / ch as f64, drained, lp, dt * rate, rate);
                             // Sleep-to-deadline for the last stretch before a beat.
                             let landed = if to_next > 0.0 && to_next < 0.0015 {
                                 let target = now + Duration::from_secs_f64(to_next);
@@ -2914,7 +2929,7 @@ mod playhead_estimate_tests {
             let mut cur = heard + ahead as f64;
             while cur >= b as f64 { cur -= (b - a) as f64; }
             let cur = ((cur as u64) / 512) * 512;
-            if est.update(cur.max(a), ahead as f64, Some((a, b)), step, SR) { wraps += 1; }
+            if est.update(cur.max(a), ahead as f64, None, Some((a, b)), step, SR) { wraps += 1; }
             out.push(est.frames);
         }
         (out, wraps)
@@ -2972,7 +2987,7 @@ mod playhead_estimate_tests {
         let step = SR as f64 / 1000.0;
         for i in 1..=2000u64 {
             let heard = 100_000 + i * 48;
-            est.update(heard + 4_000, 4_000.0, None, step, SR);
+            est.update(heard + 4_000, 4_000.0, None, None, step, SR);
         }
         assert!((est.frames - (100_000.0 + 2000.0 * 48.0)).abs() < 600.0, "{}", est.frames);
     }
@@ -3021,7 +3036,7 @@ mod beat_clock_tests {
                 while cur >= b { cur -= b - a; }
             }
             let cur = (cur as u64 / 512) * 512;
-            let to_next = clock.tick(&g, SR, cur, AHEAD, lp_now, step, SR as f64);
+            let to_next = clock.tick(&g, SR, cur, AHEAD, None, lp_now, step, SR as f64);
             let landed = (to_next > 0.0 && to_next < 0.0015).then(|| to_next * SR as f64);
             if let Some(b) = clock.finish(&g, SR, landed, lp_now) { sent.push((ms, b)); }
         }
