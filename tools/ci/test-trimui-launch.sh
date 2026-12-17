@@ -9,6 +9,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export OPENDECK_STAY_AWAKE="$work/stay_awake"   # never the real /tmp/stay_awake
+export OPENDECK_OUT_DEVICE=no-such-interface      # the built-in output, whatever cards this machine has
 
 setup() {
   rm -rf "$work/app" "$work/bin"; mkdir -p "$work/app" "$work/bin"
@@ -20,6 +21,7 @@ case "\$1" in --version|--list-audio-devices) echo opendeck; exit 0;; esac
 cat "$work/ps" >> "$work/ran-with"
 echo "\$OPENDECK_STRETCH" > "$work/stretch"
 echo "\$OPENDECK_RING_MS" > "$work/ring"
+echo "\$OPENDECK_AUDIO_PERIOD" > "$work/period"
 [ -e "$work/stay_awake" ] && echo yes > "$work/awake-while" || echo no > "$work/awake-while"
 EOF
   # iw: power save is a file.
@@ -49,6 +51,8 @@ echo "ok: power save off while the deck ran, back on after"
 echo "ok: key lock on Rubber Band R3 short"
 [ -z "$(cat "$work/ring")" ] || fail "OPENDECK_RING_MS=$(cat "$work/ring"): a fixed ring is filled whole; the deck sizes its own"
 echo "ok: the deck sizes its own ring"
+[ "$(cat "$work/period")" = 6144 ] || fail "built-in output: OPENDECK_AUDIO_PERIOD=$(cat "$work/period"), want 6144 (three dmix periods)"
+echo "ok: the built-in output gets three dmix periods of buffer"
 
 # A reconnect turns it back on mid-set: the launcher says off again, and
 # stops saying it once the deck has quit.

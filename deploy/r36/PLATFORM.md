@@ -302,10 +302,23 @@ this dmix with every fifth wake late, through a click track: the heard
 position was 13 ms off typically and 64 ms at worst; now 0.02 ms typically
 and within ~1 ms, Link's estimate within 0.1 ms.
 
-Why the thread wakes late is still open (all cores online, RT throttling at
-95 %, 41 °C, no major faults, 500 MB free). A late wake that the card
-survives is now harmless; one longer than the card's buffer is a real
-dropout.
+Why the thread wakes late: TrimUI's dmix (`/etc/asound.conf`, the codec in
+2 048-frame periods, 8 192 buffer) now and then lets its client sleep
+through one period. `examples/alsa_wakes`, playing silence with the deck
+not running (MainUI holds the same dmix), 90-120 s each:
+
+| stream buffer (`OPENDECK_AUDIO_PERIOD`) | wakes with < 5 ms left | lead normally |
+|---|---|---|
+| cpal default (4 096 here) | 3.3-2.7 a minute | 42.7 ms |
+| 4 096 | 6.7 a minute | 42.7 ms |
+| **6 144** (three dmix periods) | **0** | 85.3 ms |
+| 8 192 | 0 | 128 ms |
+
+The missed wake happens with every buffer (the 4 064-frame callbacks are
+there in each run); only the margin left changes. Not load, heat, RT
+throttling or hotplug. The launcher asks for 6 144 on the built-in output:
+a missed wake leaves 42 ms, for ~43 ms more from PLAY to sound (SYNC counts
+the card, so it is not moved).
 
 ### PLAY from a cue
 

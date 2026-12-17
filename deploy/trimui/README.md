@@ -41,6 +41,10 @@ driver); the bundled glibc and SDL in `lib/` are a fallback only.
 `settings.env`, one `OPENDECK_*` line each, overrides the launcher:
 `OPENDECK_DECKS=1`, `OPENDECK_STRETCH=bungee`, `OPENDECK_OUT_DEVICE=...`.
 
+The built-in output gets a 6 144-frame buffer (`OPENDECK_AUDIO_PERIOD`):
+TrimUI's dmix now and then lets the output thread sleep through one of its
+42.7 ms periods, and a smaller buffer was then all but empty.
+
 Key lock runs Rubber Band R3 with its short window (`r3-short`). Measured
 on a Brick, one deck at +8 %: WSOLA 0.012 of a core, Bungee 0.11, R2 0.38,
 R3 short 0.36, full R3 1.26 (too slow). `bungee` and `wsola` are the

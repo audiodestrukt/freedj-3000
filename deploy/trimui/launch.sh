@@ -160,7 +160,15 @@ EOF
   echo "-- audio: card $card ($want), $f, deck A on 1-2, deck B on 3-4" >> diag.txt
 else
   rm -f .asoundrc
-  echo "-- audio: no '$want' interface: both decks on the default output" >> diag.txt
+  # The built-in output goes through TrimUI's dmix (2 048-frame periods).
+  # Its client thread misses one of the dmix's wake-ups every ~10 s
+  # whatever the stream asks for (examples/alsa_wakes, idle: 3-7 a minute),
+  # and with cpal's default 4 096-frame buffer that left 0.7 ms in the card:
+  # two in a row is a dropout. Three periods' buffer leaves 42 ms then
+  # (0 near-empty wakes in 2 min), for ~43 ms more from PLAY to sound.
+  # SYNC counts the card's latency, so it is not moved by it.
+  export OPENDECK_AUDIO_PERIOD="${OPENDECK_AUDIO_PERIOD:-6144}"
+  echo "-- audio: no '$want' interface: both decks on the default output, ${OPENDECK_AUDIO_PERIOD}-frame buffer" >> diag.txt
 fi
 
 # ── Where it runs from (a FAT card may not run programs: then from /tmp) ───
