@@ -742,6 +742,7 @@ impl AudioHandle {
                 );
         let mut proc = proc;
         proc.cap_fill = cap_fill;
+        proc.scrubbing = Arc::clone(&scrub.target);
         // Its own thread, or (an output with none) the output's callback.
         let (processor, inline) = if out.runs_processor() {
             (None, Some(proc))
@@ -1212,6 +1213,15 @@ impl Render {
 }
 
 // ── Processor loop ────────────────────────────────────────────────────────────
+
+/// Primed audio made with `made` (speed bits, key lock, KEY SHIFT) is not
+/// what the deck asks for now (`ask`): the key changed, or the speed by
+/// more than 0.5 % (SYNC moves it a little all the time; that much plays
+/// out of a primed ring in a fraction of a millisecond's difference).
+fn differs(made: (u32, bool, i32), ask: (u32, bool, i32)) -> bool {
+    let (a, b) = (f32::from_bits(made.0), f32::from_bits(ask.0));
+    made.1 != ask.1 || made.2 != ask.2 || (a - b).abs() > 0.005 * b.max(0.01)
+}
 
 /// The source sample being heard: the decoder cursor `pos` less what is
 /// still queued (`in_flight`), or plus it when the read runs backwards
@@ -1788,6 +1798,15 @@ pub(crate) struct Processor {
     /// ring is long on purpose, for a board slow to wake the processor).
     cap_fill:   bool,
     stats:      Arc<AudioStats>,
+    /// The paused jog's target (`ScrubShared::target`): while it is set the
+    /// callback reads the track itself, and nothing is primed.
+    scrubbing:  Arc<AtomicU64>,
+    /// What the queued audio was made with (speed bits, key lock, KEY
+    /// SHIFT, reading backwards), and since when, paused, the deck has
+    /// asked for something else: primed audio is made again once that has
+    /// held still a moment.
+    made_with:  Option<(u32, bool, i32)>,
+    changed_at: Option<opendeck_types::time::Instant>,
 
     stretcher:  Stretcher,
     /// Internal read cursor: the processor owns this; the UI / HID jump
@@ -1900,6 +1919,9 @@ impl Processor {
             samples, position, playing, speed, key_lock, key_shift, lp, drain_flag, in_flight, seek_request, jump,
             stems, complete, dvs, sample_rate, file_ch, device_ch, producer, ring_len, stats,
             cap_fill: true,   // start_ring sets it
+            scrubbing: Arc::new(AtomicU64::new(NO_SEEK)),   // start_ring shares the handle's
+            made_with: None,
+            changed_at: None,
             stretcher,
             proc_pos: 0,
             ts_out: Vec::with_capacity(BLOCK_FRAMES * file_ch * 8),
@@ -1918,6 +1940,22 @@ impl Processor {
             turn_view: None,
             xf_buf: Vec::with_capacity(BLOCK_FRAMES * file_ch),
         }
+    }
+
+    /// Paused: room in the ring to make the coming sound ahead of PLAY.
+    fn prime_wanted(&self) -> bool {
+        if self.drain_flag.load(Ordering::Acquire) || self.scrubbing.load(Ordering::Acquire) != NO_SEEK
+            || self.samples.load().is_empty() {
+            return false;
+        }
+        let spd = f32::from_bits(self.speed.load(Ordering::Relaxed));
+        let need = back_pressure_slots(spd, self.device_ch);
+        let to = if self.cap_fill {
+            fill_target(spd, self.stats.max_request.load(Ordering::Relaxed), self.sample_rate, self.device_ch)
+        } else {
+            (self.stats.max_request.load(Ordering::Relaxed) > 0).then(|| self.ring_len.saturating_sub(need))
+        };
+        to.is_some_and(|t| self.queued() < t && self.producer.slots() >= need)
     }
 
     /// The processor's own thread: step, and wait as each step asks.
@@ -2040,6 +2078,26 @@ impl Processor {
             }
             self.rev = want_rev;
             self.jump.reading_rev.store(self.rev, Ordering::Relaxed);
+            // Primed audio made at another speed or key (the pitch fader,
+            // KEY SHIFT or key lock moved while cued): once the change has
+            // held still for 100 ms, make it again, from what is heard.
+            let ask = (f32::from_bits(self.speed.load(Ordering::Relaxed)).clamp(0.25, 4.0).to_bits(),
+                       self.key_lock.load(Ordering::Relaxed), self.key_shift.load(Ordering::Relaxed));
+            if req == NO_SEEK && self.queued() > 0 {
+                match self.made_with {
+                    Some(m) if differs(m, ask) => {
+                        let now = opendeck_types::time::Instant::now();
+                        let since = *self.changed_at.get_or_insert(now);
+                        if now.duration_since(since) >= Duration::from_millis(100) {
+                            let queued = self.queued() / device_ch;
+                            req = jump_target(self.proc_pos, queued, f32::from_bits(m.0), self.held.round() as usize, 0, self.rev,
+                                              file_ch, self.samples.load().len());
+                            log::debug!("proc: priming again (speed, key lock or key shift moved while paused)");
+                        }
+                    }
+                    _ => self.changed_at = None,
+                }
+            }
             if req != NO_SEEK {
                 log::debug!("proc: seek {} → {req} (paused)", self.proc_pos);
                 self.stretcher.reset();
@@ -2048,8 +2106,19 @@ impl Processor {
                 self.position.store(self.proc_pos, Ordering::Relaxed);
                 self.in_flight.store(0, Ordering::Relaxed);
                 self.drain_flag.store(true, Ordering::Release);
+                self.made_with = None;
+                self.changed_at = None;
+                self.drain_wait = Some(0);
+                return Wait::Sleep(Duration::from_millis(1));
             }
-            return Wait::Park(Duration::from_millis(50));
+            // Primed: the sound from here is in the ring, made, so PLAY is
+            // heard on the output's very next buffer.  On a slow core (the
+            // Brick's R3 short) the stretcher, reset by the CUE, could not
+            // make the first buffers in time from a standing start: a burst
+            // of underruns, and a synced deck starting 80 ms off the beat.
+            // Nothing while the record or the jog has the deck, or before the
+            // output has asked for anything (its request sizes the fill).
+            if !self.prime_wanted() { return Wait::Park(Duration::from_millis(50)); }
         }
 
         // Load the current track buffer once per block (lock-free).  A runtime
@@ -2312,6 +2381,8 @@ impl Processor {
         let shift = self.key_shift.load(Ordering::Relaxed) as f32;
         let semitones = shift + if self.key_lock.load(Ordering::Relaxed) { 0.0 } else { 12.0 * spd.log2() };
         self.stretcher.set_pitch_semitones(semitones);
+        self.made_with = Some((spd.to_bits(), self.key_lock.load(Ordering::Relaxed), shift as i32));
+        self.changed_at = None;
 
         // ── Timestretch ───────────────────────────────────────────────────────
         self.ts_out.clear();
@@ -2384,11 +2455,17 @@ impl Processor {
         let src_frames_ahead =
             ((ring_out_frames as f64 + lag_frames + card_frames + fixed_frames) * spd as f64) as u64 + self.held.round() as u64;
         let card_src = (card_frames * spd as f64) as u64;
-        self.in_flight.store_draining(src_frames_ahead * file_ch as u64, card_src * file_ch as u64, card_ns);
+        // Paused (priming the ring for PLAY): nothing is published, so the
+        // deck still reads where it stands (the paused jog and the waveform
+        // drag start from `position`); PLAY's first block publishes it all.
+        let publish = self.playing.load(Ordering::Relaxed);
+        if publish {
+            self.in_flight.store_draining(src_frames_ahead * file_ch as u64, card_src * file_ch as u64, card_ns);
+        }
         // Advance the shared position so the UI/renderer sees it — unless a
         // seek arrived during this block: then the UI already published the
         // new spot and this store would overwrite it with the stale cursor.
-        if self.seek_request.load(Ordering::Acquire) == NO_SEEK {
+        if publish && self.seek_request.load(Ordering::Acquire) == NO_SEEK {
             self.position.store(shown_pos(self.proc_pos, self.turn_view), Ordering::Relaxed);
         }
         // A quantized turn is heard once what was read since it is all that
@@ -2965,6 +3042,60 @@ mod host_output_tests {
         deck.set_playing(false);
         pull(&mut out, 10);   // the stop fade and what the ring held
         assert_eq!(pull(&mut out, 10), 0.0, "paused: silence");
+    }
+
+    /// PLAY from a cue is heard on the output's very next buffer: the cue's
+    /// sound is made while the deck waits on it.  On the TrimUI Brick the
+    /// stretcher, reset by the CUE, had to make the first 85 ms (two of its
+    /// dmix's periods) from a standing start on a slow core: PLAY began with
+    /// a burst of underruns, and a synced deck 80 ms off the beat.  Here the
+    /// output asks for PLAY's first buffer the instant PLAY is pressed (no
+    /// processor anywhere is that quick from a reset), the tempo and KEY
+    /// SHIFT moved while cued are what it plays, and the playhead still
+    /// reads the cue while it waits.
+    #[test]
+    fn play_from_a_cue_is_heard_on_the_first_buffer() {
+        let _gain = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_output_gain_db(0.0);
+        let sr = 48_000u32;
+        let slot: HostSlot = Arc::new(Mutex::new(None));
+        let deck = AudioHandle::open(Box::new(HostOut { sample_rate: sr, slot: Arc::clone(&slot) }), None).unwrap();
+        let mut out = slot.lock().unwrap().take().unwrap();
+        let tone: Vec<f32> = (0..sr as usize * 8).flat_map(|i| {
+            let s = 0.5 * (i as f32 * 1_000.0 * std::f32::consts::TAU / sr as f32).sin();
+            [s, s]
+        }).collect();
+        deck.load_samples(Arc::new(crate::pcm::Pcm::new(tone)), sr, 2).unwrap();
+        let mut buf = vec![0f32; 2_032 * 2];
+        let wait = |out: &mut HostOutput, buf: &mut Vec<f32>, ms: u64| {
+            for _ in 0..ms / 10 { out.fill(buf); thread::sleep(Duration::from_millis(10)); }
+        };
+        for (cue_s, speed, shift) in [(2u64, 1.0f32, 0), (5, 1.06, 2)] {
+            let cue = cue_s * sr as u64 * 2;
+            deck.seek(cue);                        // CUE, paused
+            wait(&mut out, &mut buf, 150);
+            deck.speed_store(speed);               // the pitch fader, key lock off and KEY SHIFT, cued
+            deck.key_lock.store(speed == 1.0, Ordering::Relaxed);
+            deck.key_shift.store(shift, Ordering::Relaxed);
+            wait(&mut out, &mut buf, 400);
+            let heard = heard_sample(deck.position.load(Ordering::Relaxed), deck.in_flight.load(Ordering::Relaxed), false);
+            assert!(heard.abs_diff(cue) <= 2, "paused at the cue: the playhead reads {heard}, cue {cue}");
+            let before = deck.stats.underrun_events.load(Ordering::Relaxed);
+            deck.set_playing(true);
+            out.fill(&mut buf);                    // the very next buffer
+            let first = buf[..256].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let all = buf.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(first > 0.3 && all > 0.4, "PLAY at {speed}x: the first buffer peaks at {first:.2} (start) / {all:.2}");
+            assert_eq!(deck.stats.underrun_events.load(Ordering::Relaxed), before, "PLAY from the cue underran");
+            // Made at the speed and key asked for: 1 kHz, times the speed
+            // (key lock off), two semitones up.
+            let want = 1_000.0 * speed as f64 * 2f64.powf(shift as f64 / 12.0);
+            let crossings = buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            let hz = crossings as f64 * sr as f64 / 2_032.0;
+            assert!((hz - want).abs() < want * 0.02, "PLAY at {speed}x, +{shift}: {hz:.0} Hz, want {want:.0}");
+            deck.set_playing(false);
+            wait(&mut out, &mut buf, 50);
+        }
     }
 
     /// Two plugin decks in one process each fill their own output: the host
