@@ -4,6 +4,53 @@ Dan's open list, newest first.  Topic lists: [TODO-cdj-3000.md](TODO-cdj-3000.md
 [TODO-analysis.md](TODO-analysis.md); ideas not yet work:
 [design/product-ideas.md](design/product-ideas.md).
 
+## SYNC latency and soak
+
+Background: [bugfixes/handheld-sync-sawtooth.md](bugfixes/handheld-sync-sawtooth.md).
+
+- **Latency compensation read from the system, not a typed offset**
+  (Dan, 2026-12-17).  Plan: [design/latency-compensation.md](design/latency-compensation.md).
+  Today a follower holds a constant offset that depends on the setup
+  (Brick +9.5 ms, desktop + MAYA +21.6 ms behind an XDJ-1000MK2).
+  1. Log what each platform reports (ALSA delay / status timestamps,
+     PipeWire latency, cpal) next to the measured offset.
+  2. Use it per backend (ALSA, PipeWire, CoreAudio, iOS, AAudio, WASAPI).
+  3. Master beat-to-sound table by model (XDJ-1000MK2 first).
+  4. Calibration per output device: mic round trip, hearing the master,
+     by ear in MENU as the last resort.
+  5. LATENCY readout in MENU.
+- **Confirm the desktop's late-Wi-Fi-beat fix by recording** (4117616):
+  the deck log went 35 -> 0 false beats; one 5-minute click run with
+  "SYNC Test 128" on the XDJ is still owed.
+- **Full benchmark soak, every platform** (Dan, 2026-12-17).  A
+  repeatable run per platform before each release, results in
+  `docs/BENCHMARKS.md`:
+  - *Platforms*: Linux desktop (PipeWire and plain ALSA), macOS, Windows,
+    iPad, iPhone, Android, Pi 5, Pi 4, Pi Zero W, R36, TrimUI Brick, web,
+    Overdeck plugin.
+  - *Masters*: XDJ-1000MK2, CDJ-3000 (unit or emulator), another
+    OpenDeck; and OpenDeck as master with the XDJ following.
+  - *Networks*: cable, Wi-Fi, a machine on both (the duplicate-beat case).
+  - *Length*: 1 hour per run (sync_track.py `--mins 60`), plus a 4-hour
+    run on the handhelds on battery.
+  - *Scenarios inside a run*: steady; pitch moves (±2, ±6 %, ramps);
+    master handoff; track load mid-run; KEY LOCK on/off; each stretch
+    engine (R3, R2, Bungee, WSOLA) where the platform offers it; screen
+    off / backgrounded on phones.
+  - *Measured*: offset median and spread (two_deck_clicks.py), drift per
+    minute, worst beat, false beats and underruns from the deck log, CPU,
+    temperature and throttling, memory growth, battery drain.
+  - *Pass*: within ±2 ms of the setup's offset (±2 ms of zero once
+    compensation lands), no drift, no underruns, no memory growth.
+  - *Tooling*: one script that starts the recording, the deck and the
+    script for the run, then writes a results row; a long-run mode for
+    two_deck_clicks.py (per-minute summary, events marked).
+- **Queued from the sawtooth bench**: XDJ-1000MK2 cannot browse OpenDeck
+  (needs `export.pdb` + ANLZ); a cut-off WAV loads with a nonsense tempo
+  (should load its real length); a bare click track reads at 2:3 tempo;
+  TrimUI's misleading dmix warning; a silent device at startup counted as
+  underruns.
+
 ## DVS
 
 - **Key lock with the record (optional, #92).**  The record plays the

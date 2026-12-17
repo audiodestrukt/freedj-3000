@@ -214,9 +214,12 @@ Brick's codec. Part 4 is in both and is not separated yet: a recorder that
 stamps captured clicks with the card's capture time against the master's
 packets on the wire would measure it with no second deck.
 
-**Plan:** a trim per (output device, master model), defaults measured on
-this bench, adjustable by ear in a MENU (clicks on both decks); first check
-that `OPENDECK_OUTPUT_LATENCY_MS=21.6` on the desktop lands within ~1 ms.
+**Plan** (revised 2026-12-17, [design/latency-compensation.md](../design/latency-compensation.md)):
+read parts 1-3 from the system the way a DAW reads its driver (ALSA status
+timestamps / PipeWire, CoreAudio, AAudio, WASAPI), keep a table per master
+model for part 4, and calibrate only what the system does not report (a mic
+round trip, hearing the master, by ear in MENU as the last resort). A typed
+offset per setup is the fallback, not the answer.
 
 ## Found on the way
 
