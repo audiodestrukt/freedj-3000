@@ -719,11 +719,28 @@ impl MasterBeats {
 /// ms.  A real beat is never closer than 300 ms (200 BPM), so a beat from the
 /// same player inside `TWIN_MS` is the twin.
 pub const TWIN_MS: u64 = 100;
-pub fn beat_is_twin(last: &mut HashMap<u8, Instant>, player: u8, now: Instant) -> bool {
-    if let Some(t) = last.get(&player) {
-        if now.duration_since(*t) < Duration::from_millis(TWIN_MS) { return true; }
+
+/// The beats last taken from each player: when, and their beat in the bar.
+pub type RecentBeats = HashMap<u8, [Option<(Instant, u8)>; 2]>;
+
+/// A copy of a beat already taken, not a new one: inside `TWIN_MS` of the
+/// last, or with the beat-in-bar of one taken less than ¾ of a beat
+/// (`period_s`) ago.  A machine on two networks to the same players (Wi-Fi
+/// and a cable) hears every broadcast twice, the Wi-Fi copy up to a beacon
+/// interval late: 105-108 ms after the wired one here, past `TWIN_MS`, and
+/// each was taken as a master beat a quarter of a beat early, SYNC nudged
+/// the deck and it played ~10 ms late for 3-4 beats every ~6 s.  A real next
+/// beat has the next beat-in-bar; in a one-beat loop the same one comes a
+/// whole beat later.
+pub fn beat_is_twin(recent: &mut RecentBeats, player: u8, beat_in_bar: u8, period_s: f64, now: Instant) -> bool {
+    let r = recent.entry(player).or_default();
+    let copy_window = Duration::from_secs_f64((period_s.max(0.3) * 0.75).min(2.0));
+    for (t, bib) in r.iter().flatten() {
+        let dt = now.saturating_duration_since(*t);
+        if dt < Duration::from_millis(TWIN_MS) || (*bib == beat_in_bar && dt < copy_window) { return true; }
     }
-    last.insert(player, now);
+    r[1] = r[0];
+    r[0] = Some((now, beat_in_bar));
     false
 }
 
@@ -1331,7 +1348,7 @@ fn listen_beat(
     let sock = bind_shared(PORT_BEAT)?;
     log::info!("ProDJ Link: listening for beats on port {PORT_BEAT}");
     let tx = send_socket().ok()?;
-    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: HashMap::new(), clock: MasterBeats::default() };
+    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: RecentBeats::new(), clock: MasterBeats::default() };
     spawn("prodj-rx-50001", PORT_BEAT, sock, move |data, addr| {
         log::debug!("ProDJ rx :50001 {} bytes from {addr} — {:02X?}", data.len(), data);
         diag_packet(50001, addr, data);
@@ -1346,7 +1363,7 @@ pub(crate) struct BeatRx {
     pub beat2_anchor: Arc<AtomicU64>,
     pub beat2_player: Arc<AtomicU32>,
     pub beat2_bib:    Arc<AtomicU32>,
-    pub last_beat_at: HashMap<u8, Instant>,
+    pub last_beat_at: RecentBeats,
     /// The master's beat times, cleaned of network delay.
     pub clock:        MasterBeats,
 }
@@ -1361,7 +1378,9 @@ impl BeatRx {
             // An OpenDeck sends each beat by broadcast AND unicast (see the
             // sender); the second copy lands within a few ms.  A real beat is
             // never closer than 300 ms (200 BPM), so drop the twin.
-            if beat_is_twin(last_beat_at, b.player, now) { return out; }
+            let eff_bpm = (b.bpm * b.pitch) as f64;
+            let period_s = if eff_bpm > 1.0 { 60.0 / eff_bpm } else { 0.3 };
+            if beat_is_twin(last_beat_at, b.player, b.beat_in_bar, period_s, now) { return out; }
             if let Ok(mut m) = link.peer_heard.lock() {
                 let h = m.entry(b.player).or_default();
                 h.beat_at = Some(now);
@@ -2666,13 +2685,14 @@ mod peer_phase_tests {
 
     #[test]
     fn twin_beats_within_100ms_are_dropped_and_real_ones_kept() {
-        let mut last = HashMap::new();
+        let mut last = RecentBeats::new();
         let t0 = Instant::now();
-        assert!(!beat_is_twin(&mut last, 3, t0));
-        assert!(beat_is_twin(&mut last, 3, t0 + Duration::from_millis(5)));    // the unicast copy
-        assert!(!beat_is_twin(&mut last, 4, t0 + Duration::from_millis(5)));   // another player
-        assert!(!beat_is_twin(&mut last, 3, t0 + Duration::from_millis(300))); // the next beat (200 BPM)
+        assert!(!beat_is_twin(&mut last, 3, 1, 0.3, t0));
+        assert!(beat_is_twin(&mut last, 3, 1, 0.3, t0 + Duration::from_millis(5)));    // the unicast copy
+        assert!(!beat_is_twin(&mut last, 4, 1, 0.3, t0 + Duration::from_millis(5)));   // another player
+        assert!(!beat_is_twin(&mut last, 3, 2, 0.3, t0 + Duration::from_millis(300))); // the next beat (200 BPM)
     }
+
 }
 
 #[cfg(test)]
@@ -3108,7 +3128,7 @@ mod listener_tests {
             link: Arc::clone(link),
             beat2_bpm: Arc::new(AtomicU32::new(0)), beat2_anchor: Arc::new(AtomicU64::new(0)),
             beat2_player: Arc::new(AtomicU32::new(0)), beat2_bib: Arc::new(AtomicU32::new(0)),
-            last_beat_at: HashMap::new(), clock: MasterBeats::default(),
+            last_beat_at: RecentBeats::new(), clock: MasterBeats::default(),
         }
     }
     /// A playing deck's status, with a track at `bpm` and `pitch`.
@@ -3294,6 +3314,35 @@ mod listener_tests {
         assert_eq!(link.master_beat_seq.load(Ordering::Relaxed), 1, "twin dropped");
         rx.on_packet(&beat(2, 128.0, 1.02), from(CDJ, PORT_BEAT), t0 + Duration::from_millis(460));
         assert_eq!(link.master_beat_seq.load(Ordering::Relaxed), 2, "the next beat counts");
+    }
+
+    /// The desktop bench, on a cable and Wi-Fi to the same network, took
+    /// the Wi-Fi copy of the XDJ's beat (106 ms after the wired one) as a
+    /// new master beat every ~6 s: SYNC read the deck a quarter beat ahead,
+    /// nudged it, and its clicks came ~10 ms late for 3-4 beats.  A copy is
+    /// the same beat however late it lands; a real next beat counts, and so
+    /// does a one-beat loop's, which repeats its beat-in-bar a beat later.
+    #[test]
+    fn a_late_wifi_copy_of_the_masters_beat_is_not_a_new_beat() {
+        let link = LinkState::new(ME);
+        link.master_player.store(2, Ordering::Relaxed);
+        let mut rx = beat_rx(&link);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let seq = |link: &LinkState| link.master_beat_seq.load(Ordering::Relaxed);
+        let at = |bib: u8| { let mut p = beat(2, 128.0, 1.008); p[0x5c] = bib; p };
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(0));
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(106));        // the Wi-Fi copy
+        assert_eq!(seq(&link), 1, "a copy 106 ms late is the same beat");
+        rx.on_packet(&at(2), from(CDJ, PORT_BEAT), ms(465));        // the next beat
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(470));        // beat 1's copy, later still
+        rx.on_packet(&at(2), from(CDJ, PORT_BEAT), ms(571));        // beat 2's copy
+        assert_eq!(seq(&link), 2, "copies after the next beat are not beats either");
+        rx.on_packet(&at(3), from(CDJ, PORT_BEAT), ms(930));
+        assert_eq!(seq(&link), 3);
+        // A one-beat loop: the same beat-in-bar, a beat apart, every time.
+        for k in 1..=4u64 { rx.on_packet(&at(3), from(CDJ, PORT_BEAT), ms(930 + k * 465)); }
+        assert_eq!(seq(&link), 7, "a one-beat loop's beats all count");
     }
 
     #[test]
