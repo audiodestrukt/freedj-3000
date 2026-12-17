@@ -284,11 +284,36 @@ steady beats over 141 s): **no underrun after the start of play** (was 4 in
 3 min); median 1.9 ms, 90 % within 5.1 ms, 99 % within 9.7 ms, worst 17.6 ms,
 mean +0.06 ms, beat-to-beat step 2.3 ms. One open event: as the XDJ's pitch
 moved +1.75 → +2.65 %, the Brick read 158 ms ahead and took ~12 beats to
-come back. That was not the fader: the Brick's output thread woke more than
-the dmix's 43 ms buffer late twice in a row (ALSA restarted it, "4064-frame
-buffers" in the log), and a restart drops what was queued in the device, so
-the sound skipped ahead ~2 × 64 ms and SYNC pulled it back. ~23 such restarts
-in 3 min: the ring now hides the silence, not the skip. Open.
+come back. That was not the fader. The Brick's output thread now and then
+wakes with the dmix all but empty (0.7 ms left of its 4 064 frames) and
+fills all of it ("4064-frame buffers" in the log; not an ALSA restart): ~23
+times in 3 min, twice in a row there. Each did two things to SYNC:
+
+- nothing left the ring while the thread was late, so the deck's playhead
+  stood still while the sound went on, then jumped by what it had missed;
+- the late callback's short lead made the card's latency read 43 ms
+  instead of 64 (lead plus half *this* buffer).
+
+SYNC heard both as the deck slipping and corrected it. Fixed in the engine
+for every platform: the output says when the ring's next frame is heard and
+the deck counts the card's share down at real time (`audio::InFlight`).
+Test `a_late_output_thread_does_not_move_the_heard_position`, a stand-in for
+this dmix with every fifth wake late, through a click track: the heard
+position was 13 ms off typically and 64 ms at worst; now 0.02 ms typically
+and within ~1 ms, Link's estimate within 0.1 ms.
+
+Why the thread wakes late is still open (all cores online, RT throttling at
+95 %, 41 °C, no major faults, 500 MB free). A late wake that the card
+survives is now harmless; one longer than the card's buffer is a real
+dropout.
+
+### PLAY from a cue
+
+CUE resets the stretcher and empties the ring. On the Brick, R3 short then
+had to make the first two dmix periods (85 ms) from a standing start at
+PLAY: a burst of underruns, and a synced deck starting ~80 ms off. A paused
+deck now makes the cue's sound ahead of PLAY (test
+`play_from_a_cue_is_heard_on_the_first_buffer`).
 
 Recording both decks on the MAYA does not work with a loud track: the XDJ's
 fixed line out clipped 24-38 % of the samples. `tools/deckbench/remote_deck.py`
