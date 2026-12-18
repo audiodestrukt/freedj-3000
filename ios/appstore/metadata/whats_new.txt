@@ -1,7 +1,7 @@
-OpenDeck DJ 1.0.
+OpenDeck DJ 1.0.2.
 
-- Your cues are kept: hot cues and memory points you set are saved for each track and are back the next time you load it. Your music files are never changed.
-- Beat 1 is where the groove comes in, so bar lines, the phase meter and the bar count are right on tracks that open with a short pickup.
-- SYNC stays on the beat by ear, not just on the network: it allows for the device's own audio delay, analysed tempos are exact, and it learns the small clock difference between two devices instead of drifting and snapping back.
-- The sound comes back by itself after headphones, AirPlay or Bluetooth are switched, a call ends, or iOS resets its audio.
-- Inside a loop, the position other players see stays in the loop.
+- SYNC holds steady: a synced deck no longer slides off the master's beat and snaps back. Measured against a real XDJ: every beat within about 2 ms over five minutes.
+- New: MENU → OUTPUT LATENCY. Line a synced deck up with the master by ear, 1 ms at a time either way; it is remembered for each output (headphones, an audio interface) and the deck moves while you listen.
+- A synced deck on Linux and in the browser is heard on the beat, not a fraction of a beat late; on Wi-Fi the master's beats are timed more steadily.
+- PLAY from a cue is on the beat from the first moment, with no stutter.
+- In MENU, left and right step any setting back and forth.
