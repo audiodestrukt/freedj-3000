@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Package OpenDeck for TrimUI handhelds (Brick, Smart Pro; stock firmware),
-# laid out like the SD card, so it copies on in one go:
+# Package OpenDeck for TrimUI handhelds (Brick, Brick Pro, Smart Pro; stock
+# firmware), laid out like the SD card, so it copies on in one go:
 #
-#   Roms/ports/OpenDeck.sh      the Ports menu entry
-#   Roms/ports/opendeck/        the deck, its fallback libraries, launch.sh
+#   Apps/OpenDeck/              the deck, its fallback libraries, launch.sh;
+#                               config.json puts it in the stock Apps menu
+#   Roms/ports/OpenDeck.sh      a Ports entry too (PortMaster-style setups),
+#                               running the same Apps/OpenDeck/launch.sh
 #
 #   deploy/pi/cross/build.sh r36 && deploy/trimui/package.sh [--dial <this computer's IP>]
 #   → target/trimui/opendeck-trimui.zip and target/trimui/sdcard/
@@ -19,8 +21,8 @@ bin=target/r36/aarch64-unknown-linux-gnu/release/opendeck-stripped
 [ -f "$bin" ] || { echo "no $bin — run deploy/pi/cross/build.sh r36 first" >&2; exit 1; }
 mkdir -p target/trimui
 rm -rf target/trimui/sdcard
-od=target/trimui/sdcard/Roms/ports/opendeck
-mkdir -p "$od/music" "$od/lib/sdl"
+od=target/trimui/sdcard/Apps/OpenDeck
+mkdir -p "$od/music" "$od/lib/sdl" target/trimui/sdcard/Roms/ports
 install -m 755 deploy/trimui/OpenDeck.sh target/trimui/sdcard/Roms/ports/OpenDeck.sh
 install -m 755 deploy/trimui/launch.sh "$od/launch.sh"
 cp deploy/trimui/config.json deploy/trimui/README.md "$od/"
@@ -42,5 +44,5 @@ if [ -n "$dial_host" ]; then
   echo 4448 > "$od/dial-port"
 fi
 rm -f target/trimui/opendeck-trimui.zip
-(cd target/trimui/sdcard && zip -qr ../opendeck-trimui.zip Roms)
+(cd target/trimui/sdcard && zip -qr ../opendeck-trimui.zip Apps Roms)
 echo "target/trimui/opendeck-trimui.zip ($(du -h target/trimui/opendeck-trimui.zip | cut -f1))${dial_host:+, dials $dial_host:4448}"

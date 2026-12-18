@@ -1,7 +1,9 @@
 # OpenDeck on TrimUI handhelds
 
-For the TrimUI Brick (and Smart Pro) on their stock firmware: Allwinner
-A133P, four Cortex-A53s, 1024x768. Same aarch64 build as the R36
+For the TrimUI Brick (and Brick Pro, Smart Pro) on their stock firmware.
+The Brick: Allwinner A133P, four Cortex-A53s, 1024x768; the others are
+expected to run the same aarch64 build (the screen size comes from SDL)
+but are untried. Same aarch64 build as the R36
 (`deploy/pi/cross/build.sh r36`), its own launcher.
 
 ## Install
@@ -11,9 +13,10 @@ deploy/pi/cross/build.sh r36
 deploy/trimui/package.sh                 # → target/trimui/opendeck-trimui.zip
 ```
 
-Unzip onto the card's root (it holds `Roms/`), merging. Music goes in
-`/mnt/SDCARD/Music` (or `Roms/ports/opendeck/music`). It appears under
-Ports as OpenDeck.
+Unzip onto the card's root (it holds `Apps/` and `Roms/`), merging. Music
+goes in `/mnt/SDCARD/Music` (or `Apps/OpenDeck/music`). It appears in the
+Apps menu as OpenDeck (and under Ports, where a setup has one). Releases
+carry the zip as `OpenDeck-<version>-trimui.zip`.
 
 ## What it runs
 
@@ -71,10 +74,10 @@ starts it, and it calls that computer on port 4448 every 3 s with a root
 shell, until the handheld reboots. On the computer:
 
 ```sh
-export R36SH_HOST=<this computer's IP> R36SH_PORT=4448 R36SH_GET=/mnt/SDCARD/Roms/ports/opendeck/dial
-deploy/r36/r36sh.py 'cat /mnt/SDCARD/Roms/ports/opendeck/diag.txt'
+export R36SH_HOST=<this computer's IP> R36SH_PORT=4448 R36SH_GET=/mnt/SDCARD/Apps/OpenDeck/dial
+deploy/r36/r36sh.py 'cat /mnt/SDCARD/Apps/OpenDeck/diag.txt'
 deploy/r36/r36sh.py --put target/r36/aarch64-unknown-linux-gnu/release/opendeck-stripped \
-    /mnt/SDCARD/Roms/ports/opendeck/opendeck
+    /mnt/SDCARD/Apps/OpenDeck/opendeck
 ```
 
 Whoever answers on that port gets root, so only on a trusted network, and

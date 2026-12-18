@@ -1,6 +1,7 @@
 #!/bin/sh
-# OpenDeck on a TrimUI handheld (Brick, Smart Pro; stock firmware), from
-# the Ports menu: Roms/ports/OpenDeck.sh runs this.  Two decks, the first
+# OpenDeck on a TrimUI handheld (Brick, Brick Pro, Smart Pro; stock
+# firmware), from the Apps menu (Apps/OpenDeck/config.json) or the Ports
+# entry Roms/ports/OpenDeck.sh.  Two decks, the first
 # two tracks of the music folder on them; with a 4-output USB interface
 # (the MAYA44) deck A plays out of outputs 1-2 and deck B out of 3-4, for a
 # real mixer.  Without one, both play out of the built-in output.
