@@ -337,12 +337,36 @@ pub struct AudioStats {
     /// ring's front, is heard: lead + buffer on from that callback.  0 until
     /// the output reports.
     pub out_front_ns: AtomicU64,
+    /// MENU → OUTPUT LATENCY for this deck's output, in µs, once the app
+    /// has set it (`extra_latency_set`); until then `OPENDECK_OUTPUT_LATENCY_MS`.
+    pub extra_latency_us: std::sync::atomic::AtomicI64,
+    pub extra_latency_set: AtomicBool,
+    /// The output device's name (what OUTPUT LATENCY is saved under).
+    pub out_name: Mutex<String>,
+}
+
+impl AudioStats {
+    /// The extra output latency in ms: what the output hides beyond what it
+    /// reports (MENU → OUTPUT LATENCY, else `OPENDECK_OUTPUT_LATENCY_MS`).
+    pub fn extra_latency_ms(&self) -> f64 {
+        if self.extra_latency_set.load(Ordering::Relaxed) {
+            self.extra_latency_us.load(Ordering::Relaxed) as f64 / 1000.0
+        } else { extra_output_latency_ms() }
+    }
+    /// Set it live: the processor counts it from its next block.
+    pub fn set_extra_latency_ms(&self, ms: f64) {
+        let ms = if ms.is_finite() { ms.clamp(-1000.0, 1000.0) } else { 0.0 };
+        self.extra_latency_us.store((ms * 1000.0).round() as i64, Ordering::Relaxed);
+        self.extra_latency_set.store(true, Ordering::Relaxed);
+    }
+    /// The output's name, "" before it opened.
+    pub fn out_name(&self) -> String { self.out_name.lock().map(|n| n.clone()).unwrap_or_default() }
 }
 
 /// A fixed extra output latency in ms (`OPENDECK_OUTPUT_LATENCY_MS`), on
 /// top of what the device reports: for an output that hides some of it
 /// (Bluetooth, an outboard converter).  Negative takes some off.  Read once.
-pub(crate) fn extra_output_latency_ms() -> f64 {
+pub fn extra_output_latency_ms() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("OPENDECK_OUTPUT_LATENCY_MS").ok().and_then(|v| v.trim().parse().ok())
         .filter(|v: &f64| v.is_finite() && v.abs() <= 1000.0).unwrap_or(0.0))
@@ -769,6 +793,7 @@ impl AudioHandle {
             },
             processor: Mutex::new(inline),
         };
+        if let Ok(mut n) = stats.out_name.lock() { *n = out.name(); }
         let stream = out.start(RenderSource(parts))?;
 
         log::info!("audio playback started ({} key-lock pipeline)", opendeck_timestretch::Engine::from_env().name());
@@ -2448,7 +2473,7 @@ impl Processor {
         } else {
             (reported as f64, 0)
         };
-        let fixed_frames = (extra_output_latency_ms() * self.sample_rate as f64 / 1000.0).max(-card_frames);
+        let fixed_frames = (self.stats.extra_latency_ms() * self.sample_rate as f64 / 1000.0).max(-card_frames);
         // A stretcher whose sound lags its own count (Bungee: one grain hop)
         // has that much more output still to come before the held input.
         let lag_frames = self.stretcher.output_delay_frames() as f64;

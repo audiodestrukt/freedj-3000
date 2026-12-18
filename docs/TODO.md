@@ -18,7 +18,8 @@ Background: [bugfixes/handheld-sync-sawtooth.md](bugfixes/handheld-sync-sawtooth
   3. Master beat-to-sound table by model (XDJ-1000MK2 first).
   4. Calibration per output device: mic round trip, hearing the master,
      by ear in MENU as the last resort.
-  5. LATENCY readout in MENU.
+  5. LATENCY readout in MENU (the by-ear trim, MENU → OUTPUT LATENCY, is
+     built: 2026-12-18).
 - **Confirm the desktop's late-Wi-Fi-beat fix by recording** (4117616):
   the deck log went 35 -> 0 false beats; one 5-minute click run with
   "SYNC Test 128" on the XDJ is still owed.

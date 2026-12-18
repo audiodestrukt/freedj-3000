@@ -114,6 +114,7 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
   low-power boards. All three hold a tone within 0.2 cents from −16 % to
   +16 %.
 - OUTPUT GAIN: 0 to −30 dB, never a boost, ramped so a change never clicks.
+- OUTPUT LATENCY: what an output hides (a USB interface, Bluetooth), set by ear in 1 ms steps either way and kept per output device; a synced deck moves with it at once.
 - AES67 network output (`OPENDECK_OUT=aes67`): straight into a networked
   mixer, no sound card, on the mixer's PTP clock. A multi-layer deck sends
   one stream per layer (`OpenDeck <host> A` … `D`), each on its own mixer

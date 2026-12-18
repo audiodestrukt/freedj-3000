@@ -1277,6 +1277,13 @@ impl DeckApp {
             let _gain = audio::GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             audio::set_output_gain_db(settings.output_gain_db);
         }
+        // OUTPUT LATENCY is kept per output: this deck's, or the env var's
+        // for an output with nothing saved yet.
+        let mut settings = settings;
+        settings.out_device = audio.stats.out_name();
+        settings.latency_default_ms = audio::extra_output_latency_ms() as f32;
+        audio.stats.set_extra_latency_ms(settings.latency_ms() as f64);
+        log::info!("audio: OUTPUT LATENCY {:+.0} ms for {:?}", settings.latency_ms(), settings.out_device);
         let full_deck = settings.full_deck;
         let cue_point = std::env::var("OPENDECK_CUE").ok().and_then(|v| v.parse::<f64>().ok())
             .map(|secs| (secs * audio.sample_rate as f64 * audio.channels as f64) as u64).unwrap_or(0);
@@ -2007,10 +2014,15 @@ impl DeckApp {
             }
             Event::Ui(UiEvent::CycleSetting(setting)) => self.cycle_setting(setting),
             Event::Ui(UiEvent::TrackSearch { next }) => self.track_search(next),
-            Event::Ui(UiEvent::MenuTap(i)) => {
+            Event::Ui(UiEvent::MenuTap(i, dir)) => {
                 if i < settings::MENU.len() {
                     self.menu_cursor = i;
-                    self.cycle_setting(settings::MENU[i].0);
+                    self.step_setting(settings::MENU[i].0, dir);
+                }
+            }
+            Event::Ui(UiEvent::MenuStep(dir)) => {
+                if self.screen_mode == ScreenMode::Menu && !self.about {
+                    self.step_setting(settings::MENU[self.menu_cursor].0, dir);
                 }
             }
             Event::Ui(UiEvent::TagTrack) => {
@@ -3258,6 +3270,12 @@ impl DeckApp {
 
     /// MENU → DVS: open the interface's input when DVS is on (the first
     /// time on iOS, the microphone permission prompt), close it when OFF.
+    /// MENU → OUTPUT LATENCY: counted from the processor's next block, so a
+    /// synced deck slides to the new spot by itself (SYNC's phase loop).
+    fn apply_output_latency(&mut self) {
+        self.audio.stats.set_extra_latency_ms(self.settings.latency_ms() as f64);
+    }
+
     fn apply_dvs(&mut self) {
         let mode = self.settings.dvs;
         self.audio.dvs.set_mode(mode);
@@ -3316,12 +3334,16 @@ impl DeckApp {
         self.dvs_was_driving = driving;
     }
 
-    /// Step a MENU setting and apply whatever it controls at runtime.
-    fn cycle_setting(&mut self, s: settings::Setting) {
+    /// Step a MENU setting on and apply whatever it controls at runtime.
+    fn cycle_setting(&mut self, s: settings::Setting) { self.step_setting(s, 1) }
+
+    /// Step a MENU setting `dir` (±1) and apply whatever it controls at
+    /// runtime.
+    fn step_setting(&mut self, s: settings::Setting, dir: i32) {
         // ABOUT is a screen, not a value: the row opens it, BACK closes it.
         if s == settings::Setting::About { self.about = true; log::info!("screen → ABOUT"); return; }
         let old_range = self.settings.tempo_range;
-        self.settings.cycle(s, 1);
+        self.settings.cycle(s, dir);
         if s == settings::Setting::TempoRange {
             // The fader stays put; the tempo follows the new range.
             let speed = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
@@ -3334,6 +3356,7 @@ impl DeckApp {
         if s == settings::Setting::DeckView { self.apply_deck_view(); }
         if s == settings::Setting::WaveColor { self.apply_wave_color(); }
         if s == settings::Setting::OutputGain { audio::set_output_gain_db(self.settings.output_gain_db); }
+        if s == settings::Setting::OutputLatency { self.apply_output_latency(); }
         if s == settings::Setting::Dvs { self.apply_dvs(); }
         if s == settings::Setting::Stems {
             // On: look for the loaded track's stems now.  Off: drop them,
@@ -3940,6 +3963,9 @@ impl DeckApp {
                 ArrowUp             => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: -1 })),
                 Enter | NumpadEnter => Some(Event::Deck(ControlEvent::Load)),
                 Backspace           => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Backspace))),
+                // The pad's left / right (BACK / LOAD in a list) as before.
+                ArrowLeft           => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Backspace))),
+                ArrowRight          => Some(Event::Deck(ControlEvent::Load)),
                 // Esc leaves SEARCH: the SEARCH key's toggle on the CDJ skin.
                 Escape if self.settings.skin == settings::Skin::Cdj3000 => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Open))),
                 Escape              => Some(Event::Deck(ControlEvent::Back)),
@@ -3966,6 +3992,13 @@ impl DeckApp {
             let ev = match code {
                 ArrowDown           => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: 1 })),
                 ArrowUp             => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: -1 })),
+                // In MENU left / right step the highlighted value back / on
+                // (OUTPUT LATENCY by ear); in the other lists they are BACK
+                // and LOAD, as the handhelds' D-pad was.
+                ArrowLeft  if self.screen_mode == ScreenMode::Menu => Some(Event::Ui(UiEvent::MenuStep(-1))),
+                ArrowRight if self.screen_mode == ScreenMode::Menu => Some(Event::Ui(UiEvent::MenuStep(1))),
+                ArrowLeft           => Some(Event::Deck(ControlEvent::Back)),
+                ArrowRight          => Some(Event::Deck(ControlEvent::Load)),
                 Enter | NumpadEnter => Some(Event::Deck(ControlEvent::Load)),
                 Backspace           => Some(Event::Deck(ControlEvent::Back)),
                 KeyG                => Some(Event::Ui(UiEvent::TagTrack)),
@@ -7696,7 +7729,7 @@ mod about_tests {
         assert!(d.settings.value(settings::Setting::About).contains(crate::screen::APP_VERSION));
         d.screen_mode = ScreenMode::Menu;
         let before = d.settings.clone();
-        d.apply(Event::Ui(UiEvent::MenuTap(last)));
+        d.apply(Event::Ui(UiEvent::MenuTap(last, 1)));
         assert!(d.about, "ABOUT open");
         assert_eq!(d.settings, before, "no setting changed");
         d.apply(Event::Deck(opendeck_protocol::ControlEvent::Back));
@@ -9515,6 +9548,41 @@ mod link_load_tests {
 mod keyboard_tests {
     use super::deck_harness::*;
     use super::*;
+
+    /// MENU → OUTPUT LATENCY by ear: right / left (the arrow keys, the
+    /// handhelds' D-pad) step it 1 ms on / back, and the deck counts it at
+    /// once: what it holds in flight grows by that much, so the heard
+    /// position (and SYNC, which places it) moves with every press.
+    #[test]
+    fn output_latency_steps_both_ways_in_the_menu_and_the_deck_counts_it() {
+        let mut d = deck(30.0);
+        let row = settings::MENU.iter().position(|(s, _)| *s == settings::Setting::OutputLatency).expect("the row");
+        d.screen_mode = ScreenMode::Menu;
+        d.menu_cursor = row;
+        let base = d.settings.latency_ms();
+        d.key(KeyCode::Enter);
+        d.audio.set_playing(true);
+        let in_flight_ms = |d: &mut DeckApp| {
+            let mut sum = 0.0;
+            for _ in 0..30 { d.run(0.02); sum += d.audio.in_flight.load(Ordering::Relaxed) as f64 / 2.0 / SR as f64 * 1000.0; }
+            sum / 30.0
+        };
+        let before = in_flight_ms(&mut d);
+        for _ in 0..52 { d.key(KeyCode::ArrowRight); }
+        for _ in 0..2 { d.key(KeyCode::ArrowLeft); }
+        assert_eq!(d.settings.latency_ms(), base + 1.0 + 50.0, "Enter stepped on once, then +52 -2");
+        assert_eq!(d.screen_mode, ScreenMode::Menu, "left does not leave the MENU");
+        assert!((d.audio.stats.extra_latency_ms() - d.settings.latency_ms() as f64).abs() < 1e-6, "live, not at the next launch");
+        let after = in_flight_ms(&mut d);
+        assert!((after - before - 50.0).abs() < 12.0, "in flight {before:.1} → {after:.1} ms: +50 counted");
+        // And back below zero.
+        for _ in 0..70 { d.key(KeyCode::ArrowLeft); }
+        assert_eq!(d.settings.value(settings::Setting::OutputLatency), format!("{:+.0} ms   ◀ ▶", base - 19.0));
+        // Elsewhere in a list left is BACK, as before.
+        d.screen_mode = ScreenMode::TagList;
+        d.key(KeyCode::ArrowLeft);
+        assert_eq!(d.screen_mode, ScreenMode::Playback);
+    }
 
     impl DeckApp {
         /// Tap a key: down, up, then the frame applies what it queued.

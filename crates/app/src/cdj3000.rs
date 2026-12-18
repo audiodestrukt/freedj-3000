@@ -3026,7 +3026,8 @@ fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings,
         let Some(rr) = list_row(pane, u, k) else { break };
         if tap(ui, rr, &format!("cdj-util-{i}")).0 {
             ui.data_mut(|d| d.insert_temp(held, (i, first)));
-            out.push(Event::Ui(UiEvent::MenuTap(i)));
+            let left = ui.input(|r| r.pointer.interact_pos()).is_some_and(|p| p.x < rr.center().x);
+            out.push(Event::Ui(UiEvent::MenuTap(i, Settings::tap_dir(MENU[i].0, left))));
         }
     }
     draw_status_strip(ui, snap, lay, u, out);
@@ -3331,7 +3332,7 @@ mod utility_tests {
         for ev in [vec![E::PointerMoved(at)], vec![btn(true)], vec![btn(false)], vec![]] {
             out.extend(frame(ctx, lay, cursor, ev).0);
         }
-        let taps: Vec<usize> = out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i)) => Some(*i), _ => None }).collect();
+        let taps: Vec<usize> = out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i, _)) => Some(*i), _ => None }).collect();
         assert!(taps.len() <= 1, "one click, one setting: {taps:?}");
         taps.first().copied()
     }
@@ -3359,6 +3360,27 @@ mod utility_tests {
                     assert_eq!(click(&egui::Context::default(), &lay, cursor, at), None, "cursor {cursor}: below the list");
                 }
             }
+        }
+    }
+
+    /// OUTPUT LATENCY's row steps down on its left half and up on its
+    /// right (◀ ▶): touch adjusts it both ways.
+    #[test]
+    fn output_latency_row_steps_down_on_the_left_and_up_on_the_right() {
+        let row = MENU.iter().position(|(s, _)| *s == Setting::OutputLatency).unwrap();
+        for lay in lays() {
+            let u = lay.screen.height() / ASPECT.y;
+            let (_, shown) = frame(&egui::Context::default(), &lay, row, vec![]);
+            let at = shown.iter().find(|(i, _)| *i == row).expect("drawn").1;
+            let dirs = |p: Pos2| {
+                let ctx = egui::Context::default();
+                let btn = |pressed| E::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut out = Vec::new();
+                for ev in [vec![E::PointerMoved(p)], vec![btn(true)], vec![btn(false)], vec![]] { out.extend(frame(&ctx, &lay, row, ev).0); }
+                out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i, d)) if *i == row => Some(*d), _ => None }).collect::<Vec<_>>()
+            };
+            assert_eq!(dirs(at), vec![-1], "on its name (the left half)");
+            assert_eq!(dirs(Pos2::new(lay.screen.max.x - 30.0 * u, at.y)), vec![1], "on its value (the right half)");
         }
     }
 

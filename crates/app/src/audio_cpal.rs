@@ -191,6 +191,7 @@ pub fn print_devices() -> Result<()> {
 }
 
 impl AudioOut for CpalOut {
+    fn name(&self) -> String { self.device.name().unwrap_or_else(|_| "default".into()) }
     fn format(&self) -> Format {
         // On a pair the deck renders stereo; the callback places it.
         let channels = if self.pair.is_some() { 2 } else { self.config.channels() as usize };

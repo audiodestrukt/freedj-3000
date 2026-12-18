@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The rows of the MENU screen, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Setting { AutoCueLevel, Quantize, QuantizeBeats, BeatJump, TempoRange, OutputGain, Player, Skin, Light, WaveColor, WavePosition, Divisions, DeckView, Stems, Dvs, PerfLog, About }
+pub enum Setting { AutoCueLevel, Quantize, QuantizeBeats, BeatJump, TempoRange, OutputGain, OutputLatency, Player, Skin, Light, WaveColor, WavePosition, Divisions, DeckView, Stems, Dvs, PerfLog, About }
 
 /// DECK VIEW is a desktop row: the iPad always shows the whole deck and the
 /// phone has its two pages.
@@ -21,6 +21,7 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::BeatJump,     "BEAT JUMP BEAT VALUE"),
     (Setting::TempoRange,   "TEMPO RANGE"),
     (Setting::OutputGain,   "OUTPUT GAIN"),
+    (Setting::OutputLatency, "OUTPUT LATENCY"),
     (Setting::Player,       "PLAYER No."),
     (Setting::Skin,         "SCREEN"),
     (Setting::Light,        "LIGHT MODE"),
@@ -41,6 +42,7 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::BeatJump,     "BEAT JUMP BEAT VALUE"),
     (Setting::TempoRange,   "TEMPO RANGE"),
     (Setting::OutputGain,   "OUTPUT GAIN"),
+    (Setting::OutputLatency, "OUTPUT LATENCY"),
     (Setting::Player,       "PLAYER No."),
     (Setting::Skin,         "SCREEN"),
     (Setting::Light,        "LIGHT MODE"),
@@ -61,6 +63,7 @@ pub const MENU: &[(Setting, &str)] = &[
     (Setting::BeatJump,     "BEAT JUMP BEAT VALUE"),
     (Setting::TempoRange,   "TEMPO RANGE"),
     (Setting::OutputGain,   "OUTPUT GAIN"),
+    (Setting::OutputLatency, "OUTPUT LATENCY"),
     (Setting::Player,       "PLAYER No."),
     (Setting::Skin,         "SCREEN"),
     (Setting::Light,        "LIGHT MODE"),
@@ -164,6 +167,9 @@ pub const LEFT_PLAYHEAD: f32 = 0.25;
 pub const AUTO_CUE_LEVELS: [f32; 8] = [-36.0, -42.0, -48.0, -54.0, -60.0, -66.0, -72.0, -78.0];
 /// OUTPUT GAIN choices (dB): a trim on the deck's output, never a boost.
 pub const OUTPUT_GAINS: [f32; 9] = [0.0, -3.0, -6.0, -9.0, -12.0, -15.0, -18.0, -24.0, -30.0];
+/// OUTPUT LATENCY's range (ms) and its step: 1 ms per press.
+pub const OUTPUT_LATENCY_RANGE: (f32, f32) = (-100.0, 250.0);
+
 /// TEMPO RANGE choices as a fraction: ±6 %, ±10 %, ±16 %, WIDE (±100 %).
 pub const TEMPO_RANGES: [f32; 4] = [0.06, 0.10, 0.16, 1.00];
 /// BEAT JUMP beat values, as on the CDJ-3000 (p.89): CALL/DELETE + BEAT
@@ -227,6 +233,20 @@ pub struct Settings {
     /// OUTPUT GAIN (dB, 0 or below): turns the deck's output down,
     /// independent of the device's volume.
     pub output_gain_db: f32,
+    /// OUTPUT LATENCY (ms) per output device, by its name: what the output
+    /// hides beyond what it reports (a USB interface's converters, Bluetooth,
+    /// an outboard DAC).  Plus makes the deck play earlier: a synced deck
+    /// heard 10 ms behind the master needs +10.  Set by ear (both decks on a
+    /// click track, until the clicks fuse); docs/design/latency-compensation.md.
+    pub output_latency_ms: std::collections::BTreeMap<String, f32>,
+    /// The output this deck plays to (not saved; the app sets it): the key
+    /// into `output_latency_ms`.
+    #[serde(skip)]
+    pub out_device: String,
+    /// OUTPUT LATENCY for an output with nothing saved yet
+    /// (`OPENDECK_OUTPUT_LATENCY_MS`, else 0; not saved).
+    #[serde(skip)]
+    pub latency_default_ms: f32,
     /// Stems: a STEMS key and panel on the CDJ-3000 screen, a STEMS pad mode
     /// in the XDJ's PERFORM screen.  Prepared stems on a stick play as the
     /// track loads; a track without them is split on the device once its
@@ -291,7 +311,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self { auto_cue_level_db: -48.0, quantize: true, tempo_range: 0.16, player: 0, jog_vinyl: true, perf_log: false, skin: Skin::Cdj3000,
                full_deck: cfg!(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")), wave_color: WaveColor::ThreeBand, divisions: Divisions::Phrase,
-               wave_position: WavePosition::Center, quantize_beats: 1.0, beat_jump_beats: 16.0, output_gain_db: 0.0, light: false, stems: true, dvs: crate::dvs::DvsMode::Off, dvs_status: "", seed: 0, phone: false }
+               wave_position: WavePosition::Center, quantize_beats: 1.0, beat_jump_beats: 16.0, output_gain_db: 0.0, output_latency_ms: Default::default(), out_device: String::new(), latency_default_ms: 0.0, light: false, stems: true, dvs: crate::dvs::DvsMode::Off, dvs_status: "", seed: 0, phone: false }
     }
 }
 
@@ -397,6 +417,12 @@ impl Settings {
             Setting::WavePosition => c.wave_position = step(&[WavePosition::Center, WavePosition::Left], c.wave_position, dir),
             Setting::TempoRange   => c.tempo_range = step(&TEMPO_RANGES, c.tempo_range, dir),
             Setting::OutputGain   => c.output_gain_db = step(&OUTPUT_GAINS, c.output_gain_db, dir),
+            // A trim, not a list: no wrap, so a step past the end stays there.
+            Setting::OutputLatency => {
+                let (lo, hi) = OUTPUT_LATENCY_RANGE;
+                let v = (c.latency_ms() + dir as f32).round().clamp(lo, hi);
+                c.output_latency_ms.insert(c.out_device.clone(), v);
+            }
             Setting::Player       => c.player = step(&[0u8, 1, 2, 3, 4, 5, 6], c.player, dir),
             Setting::Skin if c.phone => {}
             Setting::Skin         => c.skin = step(&[Skin::Xdj1000Mk2, Skin::Cdj3000], c.skin, dir),
@@ -422,6 +448,7 @@ impl Settings {
             Setting::BeatJump     => format!("{}   (CALL/DELETE + BEAT JUMP)", beats_text(self.beat_jump_beats)),
             Setting::WavePosition => self.wave_position.label().into(),
             Setting::TempoRange   => Self::range_label(self.tempo_range),
+            Setting::OutputLatency => format!("{:+.0} ms   ◀ ▶", self.latency_ms()),
             Setting::OutputGain   => if self.output_gain_db == 0.0 { "0 dB".into() } else { format!("{:.0} dB", self.output_gain_db) },
             Setting::Player if self.player == 0 => "AUTO   (applies at next launch)".into(),
             Setting::Player       => format!("{}   (applies at next launch)", self.player),
@@ -437,6 +464,18 @@ impl Settings {
             Setting::About        => format!("{}   ▶", crate::screen::APP_VERSION),
             Setting::PerfLog      => if self.perf_log { "ON   (Documents/opendeck-perf.log)".into() } else { "OFF".into() },
         }
+    }
+
+    /// OUTPUT LATENCY for the output this deck plays to.
+    pub fn latency_ms(&self) -> f32 {
+        self.output_latency_ms.get(&self.out_device).copied().unwrap_or(self.latency_default_ms)
+    }
+
+    /// Which way a tap on a MENU row steps it: OUTPUT LATENCY goes down on
+    /// the row's left half and up on its right (◀ ▶); every other row steps
+    /// on, as the unit's MENU does.
+    pub fn tap_dir(s: Setting, left_half: bool) -> i32 {
+        if s == Setting::OutputLatency && left_half { -1 } else { 1 }
     }
 
     /// "±16" / "WIDE" — also the badge under the BPM box.
@@ -472,6 +511,48 @@ mod tests {
         assert!(!back.stems, "STEMS as left");
         assert_eq!(back.full_deck, s.full_deck, "DECK VIEW as left");
         assert!(mem.get("opendeck-settings").is_some_and(|j| j.contains("\"stems\":false")));
+        TEST_STORE.with(|t| *t.borrow_mut() = None);
+    }
+
+    /// OUTPUT LATENCY: 1 ms a step either way, held at its ends (no wrap),
+    /// kept per output device, saved; an output with nothing saved shows the
+    /// env var's figure; the left half of its row steps down.
+    #[test]
+    fn output_latency_steps_both_ways_per_device_and_is_saved() {
+        #[derive(Default)]
+        struct Mem(std::sync::Mutex<std::collections::HashMap<String, String>>);
+        impl Store for Mem {
+            fn get(&self, k: &str) -> Option<String> { self.0.lock().unwrap().get(k).cloned() }
+            fn set(&self, k: &str, v: &str) { self.0.lock().unwrap().insert(k.into(), v.into()); }
+        }
+        TEST_STORE.with(|t| *t.borrow_mut() = Some(std::sync::Arc::new(Mem::default())));
+        let mut s = Settings::load(1);
+        s.out_device = "MAYA44 USB".into();
+        s.latency_default_ms = 3.0;
+        assert_eq!(s.value(Setting::OutputLatency), "+3 ms   ◀ ▶", "nothing saved: the env var's figure");
+        for _ in 0..20 { s.cycle(Setting::OutputLatency, 1); }
+        for _ in 0..1 { s.cycle(Setting::OutputLatency, -1); }
+        assert_eq!(s.latency_ms(), 22.0);
+        for _ in 0..30 { s.cycle(Setting::OutputLatency, -1); }
+        assert_eq!(s.value(Setting::OutputLatency), "-8 ms   ◀ ▶");
+        for _ in 0..500 { s.cycle(Setting::OutputLatency, 1); }
+        assert_eq!(s.latency_ms(), OUTPUT_LATENCY_RANGE.1, "held at the top, not wrapped");
+        for _ in 0..240 { s.cycle(Setting::OutputLatency, -1); }
+        assert_eq!(s.latency_ms(), 10.0);
+        // Another output keeps its own.
+        let mut brick = s.clone();
+        brick.out_device = "default".into();
+        assert_eq!(brick.latency_ms(), 3.0, "a different output: nothing saved for it");
+        brick.cycle(Setting::OutputLatency, -1);
+        assert_eq!(brick.latency_ms(), 2.0);
+        let mut back = Settings::load(1);
+        back.out_device = "MAYA44 USB".into();
+        assert_eq!(back.latency_ms(), 10.0, "saved for the MAYA");
+        back.out_device = "default".into();
+        assert_eq!(back.latency_ms(), 2.0, "and for the other output");
+        assert_eq!(Settings::tap_dir(Setting::OutputLatency, true), -1);
+        assert_eq!(Settings::tap_dir(Setting::OutputLatency, false), 1);
+        assert_eq!(Settings::tap_dir(Setting::OutputGain, true), 1, "other rows step on, as the unit's MENU");
         TEST_STORE.with(|t| *t.borrow_mut() = None);
     }
 

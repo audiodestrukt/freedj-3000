@@ -81,8 +81,10 @@ pub fn action(b: Button, list: bool, select_held: bool) -> Action {
         P::Y      => if list { K::KeyO } else { K::KeyY },
         P::Up     => if list { K::ArrowUp }   else { K::Equal },
         P::Down   => if list { K::ArrowDown } else { K::Minus },
-        P::Left   => if list { K::Backspace } else { K::Comma },
-        P::Right  => if list { K::Enter }     else { K::Period },
+        // In a list left / right are BACK / LOAD, and in MENU they step the
+        // highlighted value back / on (the deck decides: the arrow keys).
+        P::Left   => if list { K::ArrowLeft }  else { K::Comma },
+        P::Right  => if list { K::ArrowRight } else { K::Period },
         P::L1 if select_held => return Action::FlipBack,
         P::L1     => return Action::Flip,
         P::R1     => K::KeyE,
@@ -106,6 +108,10 @@ mod tests {
         assert_eq!(action(Button::Down, true, false), Action::Key(KeyCode::ArrowDown));
         assert_eq!(action(Button::Down, false, false), Action::Key(KeyCode::Minus));
         assert_eq!(action(Button::B, true, false), Action::Key(KeyCode::Backspace));
+        // Left / right: BACK / LOAD in a list, a value back / on in MENU.
+        assert_eq!(action(Button::Left, true, false), Action::Key(KeyCode::ArrowLeft));
+        assert_eq!(action(Button::Right, true, false), Action::Key(KeyCode::ArrowRight));
+        assert_eq!(action(Button::Left, false, false), Action::Key(KeyCode::Comma));
         assert_eq!(action(Button::B, false, false), Action::Key(KeyCode::Space));
         // No SOURCE button on a handheld: Y is it on the list screens.
         assert_eq!(action(Button::Y, true, false), Action::Key(KeyCode::KeyO));

@@ -103,8 +103,12 @@ pub enum UiEvent {
     BrowsePreview,
     /// The table's text-size key.
     BrowseFont,
-    /// MENU: a row was tapped — select it and step its value.
-    MenuTap(usize),
+    /// MENU: a row was tapped — select it and step its value this way
+    /// (`Settings::tap_dir`: OUTPUT LATENCY's left half steps down).
+    MenuTap(usize, i32),
+    /// MENU: step the highlighted setting back (-1) or on (+1): the D-pad's
+    /// and the arrow keys' left / right.
+    MenuStep(i32),
     /// GRID ADJUST touch keys (shown in place of the Bars readouts while the
     /// "– GRID" half of the ZOOM pill is selected).
     GridAdjust(GridAdjust),

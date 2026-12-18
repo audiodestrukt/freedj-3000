@@ -1,6 +1,8 @@
 # Latency compensation: lining up with the master by ear
 
-Status: plan (2026-12-17), not built.  Background and measurements:
+Status: plan (2026-12-17). Built: the by-ear trim, MENU → OUTPUT LATENCY
+(2026-12-18; per output device, live). Not built: reading the system, the
+master-model table, calibration.  Background and measurements:
 [bugfixes/handheld-sync-sawtooth.md](../bugfixes/handheld-sync-sawtooth.md).
 
 ## The problem
