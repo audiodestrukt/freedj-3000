@@ -11,6 +11,8 @@ Bungee stretcher. Since the start.
 drifting, not a constant offset". Also: decks4all (with its own Wi-Fi sync
 since 1.34) "keeps sync better".
 
+Part of the whole SYNC story: [sync-stability.md](sync-stability.md).
+
 ---
 
 ## What the tester heard

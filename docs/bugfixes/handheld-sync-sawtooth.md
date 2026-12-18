@@ -5,13 +5,16 @@ causes found, each fixed with a test; measured on the real decks with a
 click track, by recording both decks' sound. What is left is a fixed offset
 per setup (the Brick +9.5 ms, the desktop into a MAYA44 +21.6 ms behind the
 XDJ), which needs latency compensation per output device and master model
-(below, not built yet).
+(below). Since 2026-12-18 it can be set by ear, MENU → OUTPUT LATENCY
+(`f852353`); reading it from the system is planned.
 **Affected:** every deck following a master over Link; most of all a
 handheld on Wi-Fi with a slow output thread (the Brick). Several of the
 causes are in the engine and affected every platform.
 **Reported by:** Dan, testing an XDJ-1000MK2 (factory firmware) as master
 and the Brick (OpenDeck, SYNC) on Wi-Fi: the synced deck "drifts in between
 corrections", a sawtooth.
+
+Part of the whole SYNC story: [sync-stability.md](sync-stability.md).
 
 ---
 
@@ -204,7 +207,7 @@ four parts, each needing its own handling:
 | part | from | handling |
 |---|---|---|
 | 1. our output's buffering | the card's queue | automatic: the card reports its timing every callback (why the Brick's 6 144 buffer did not move SYNC) |
-| 2. what the output hides | Bluetooth, a USB interface's converters and URB queue, an outboard DAC, some ALSA plugins | a trim per output device (today one global `OPENDECK_OUTPUT_LATENCY_MS`) |
+| 2. what the output hides | Bluetooth, a USB interface's converters and URB queue, an outboard DAC, some ALSA plugins | MENU → OUTPUT LATENCY, per output device, by ear (`f852353`); to be read from the system |
 | 3. the network | the earliest packet still has the minimum path: ~0.2 ms wired, a few ms on Wi-Fi | measured live (perhaps by timing a probe to the master), else per network |
 | 4. the master itself | where a player's beat packet sits against its own sound: fixed per model | a table per model, from the name it announces, measured once per model on this bench |
 
