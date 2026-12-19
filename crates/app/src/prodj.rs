@@ -1336,6 +1336,25 @@ pub(crate) fn sync_tempo(master_bpm: f32, track_bpm: f32) -> f32 {
     (master_bpm / track_bpm).clamp(0.01, 2.0)
 }
 
+/// SYNC's tempo step, once a loop on the Link thread: the deck's tempo set
+/// so its BPM is the master's, whatever the TEMPO RANGE (it limits the
+/// slider, not SYNC; this was ±16 %, so a deck needing more played off the
+/// master's BPM).  The deck's slider is not touched.  A master reading 0 BPM
+/// (stopped, or a CDJ-3000's WIDE slider at −100 %) is not followed: the deck
+/// keeps its tempo and `None` comes back.  While a phase nudge runs it owns
+/// the heard speed, so only the tempo is written.
+pub(crate) fn follow_master_tempo(master_bpm: f32, track_bpm: f32, fader_speed: &AtomicU32, speed: &AtomicU32, trim: f32, nudging: bool) -> Option<f32> {
+    if !(master_bpm > 0.0) || !(track_bpm > 0.0) { return None; }
+    let want = sync_tempo(master_bpm, track_bpm);
+    let have = f32::from_bits(fader_speed.load(Ordering::Relaxed));
+    if (want - have).abs() > 0.0002 {
+        fader_speed.store(want.to_bits(), Ordering::Relaxed);
+        if !nudging { speed.store((want * (1.0 + trim)).to_bits(), Ordering::Relaxed); }
+        log::debug!("ProDJ sync: tempo → {:+.2}% ({master_bpm:.2} BPM)", (want - 1.0) * 100.0);
+    }
+    Some(want)
+}
+
 fn position_targets(peers: &HashMap<u8, Ipv4Addr>, me: u8) -> Vec<Ipv4Addr> {
     let mut v: Vec<Ipv4Addr> = peers.iter().filter(|(p, _)| **p != me).map(|(_, a)| *a).collect();
     v.sort();
@@ -2151,19 +2170,7 @@ impl ProDjSender {
                     if sync && cur_grid.is_some() {
                         let grid = cur_grid.as_ref().unwrap();
                         let master_bpm = f32::from_bits(link.master_bpm.load(Ordering::Relaxed));
-                        if master_bpm > 0.0 {
-                            // Tempo: our effective BPM equals the master's, whatever
-                            // the TEMPO RANGE (it limits the slider, not SYNC; this
-                            // was ±16 %, so a deck needing more played off the
-                            // master's BPM).  The deck's slider stays put.
-                            let want = sync_tempo(master_bpm, grid.bpm as f32);
-                            let have = fader as f32;
-                            let trimmed = want * (1.0 + phase.trim() as f32);
-                            if (want - have).abs() > 0.0002 {
-                                st.fader_speed.store(want.to_bits(), Ordering::Relaxed);
-                                if nudge.is_none() { st.speed.store(trimmed.to_bits(), Ordering::Relaxed); }
-                                log::debug!("ProDJ sync: tempo → {:+.2}% ({master_bpm:.2} BPM)", (want - 1.0) * 100.0);
-                            }
+                        if let Some(want) = follow_master_tempo(master_bpm, grid.bpm as f32, &st.fader_speed, &st.speed, phase.trim() as f32, nudge.is_some()) {
                             // Phase: on each master beat, nudge toward phase 0.
                             let seq = link.master_beat_seq.load(Ordering::Relaxed);
                             if seq != seen_master_beat {

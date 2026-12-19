@@ -9348,6 +9348,73 @@ mod deck_tests {
         assert!((tempo(&d) - 1.03).abs() < 1e-6, "passed it: the slider has the tempo ({})", tempo(&d));
     }
 
+    /// The tester's video (IMG_1610, macOS, 1.0.2), replayed through the
+    /// Link status listener and SYNC's tempo step.  OpenDeck, player 4, a
+    /// 135.0 BPM track on TEMPO ±16 %, slider at −0.59 %, synced to a
+    /// CDJ-3000 master on WIDE playing a 137.6 BPM track.  The CDJ's slider
+    /// is ridden from −2.5 % to −62.5 %, −100 % and back; in 1.0.2 OpenDeck
+    /// stopped at −16.00 % (113.4 BPM against the master's 72.9) with its
+    /// slider dragged to the end.  Each reading from the video below: the
+    /// deck reaches the master's BPM and its slider stays where it was.
+    #[test]
+    fn the_testers_video_synced_to_a_cdj3000_on_wide() {
+        use opendeck_link::prodj::{ProDjLink, StatusFields, TrackRef};
+        const TRACK: f32 = 135.0;          // OpenDeck's track
+        const MASTERS: f32 = 137.6;        // the CDJ-3000's track
+        let mut d = deck(5.0);
+        d.settings.tempo_range = 0.16;
+        let hand = 0.5 + 0.0059 / 0.32;    // −0.59 % on ±16 %
+        d.send(C::TempoFader { position: hand });
+
+        let mut rx = prodj::StatusRx {
+            link: Arc::clone(&d.link), beat2_player: Arc::new(AtomicU32::new(0)), last: Default::default(),
+        };
+        let cdj = std::net::SocketAddr::from(([192, 168, 1, 20], 50002));
+        let master_at = |pct: f32| ProDjLink::new(1).build_status_cdj3000(&StatusFields {
+            track: Some(TrackRef { player: 1, slot: 3, kind: 1, id: 7 }), serving: false,
+            playing: true, track_loaded: true, master: true, sync: false, on_air: true,
+            pitch: 1.0 + pct / 100.0, bpm: Some(MASTERS), beat: Some(17), beat_in_bar: Some(1),
+            handoff_to: None, counter: 1, sync_counter: 1,
+        }, None);
+        // One pass of the Link thread's SYNC step, then a frame.
+        let follow = |d: &mut DeckApp| {
+            let master = f32::from_bits(d.link.master_bpm.load(Ordering::Relaxed));
+            let got = prodj::follow_master_tempo(master, TRACK, &d.fader_speed, &d.audio.speed, 0.0, false);
+            d.tick();
+            got
+        };
+        let heard_bpm = |d: &DeckApp| TRACK * f32::from_bits(d.audio.speed.load(Ordering::Relaxed));
+        let drawn = |d: &DeckApp| d.fader_drawn().map(|p| (p * 1e4).round() / 1e4);
+        let at_hand = Some(((hand as f32) * 1e4).round() / 1e4);
+
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        // The master's slider as the video shows it (0:06-0:26, 0:33-0:45).
+        for pct in [-2.5, -35.0, -5.0, -20.5, -62.5, -47.6, -47.0, 10.5, -3.0] {
+            rx.on_packet(&master_at(pct), cdj);
+            assert!(follow(&mut d).is_some());
+            let master = MASTERS * (1.0 + pct / 100.0);
+            assert!((heard_bpm(&d) - master).abs() < 0.05,
+                "master at {pct:+}% ({master:.1} BPM): OpenDeck plays {:.1}", heard_bpm(&d));
+            assert_eq!(drawn(&d), at_hand, "the slider stays put with the master at {pct:+}%");
+        }
+
+        // OpenDeck's own slider dragged while synced: the master's BPM holds.
+        let master = heard_bpm(&d);
+        for pos in [0.0, 1.0, 0.3] {
+            d.send(C::TempoFader { position: pos });
+            follow(&mut d);
+            assert!((heard_bpm(&d) - master).abs() < 0.05, "slider at {pos}: {:.1} BPM", heard_bpm(&d));
+            assert_eq!(drawn(&d), Some(pos), "drawn where the hand left it");
+        }
+
+        // The CDJ's slider at −100 % (0:21): it reads 0.0 BPM.  Not followed:
+        // the deck keeps the last tempo rather than grinding to a halt.
+        rx.on_packet(&master_at(-100.0), cdj);
+        assert_eq!(follow(&mut d), None);
+        assert!((heard_bpm(&d) - master).abs() < 0.05, "held at {master:.1}: {:.1}", heard_bpm(&d));
+    }
+
     // ── Loops and SLIP: the paths the tests above don't walk ────────────────
 
     fn looping(d: &DeckApp) -> bool { d.audio.loop_active.load(Ordering::Relaxed) }
