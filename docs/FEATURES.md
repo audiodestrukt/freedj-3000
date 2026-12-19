@@ -45,7 +45,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 |---|---|---|
 | BPM and beat grid for tracks without rekordbox data: tempo and phase fitted together, rekordbox's beat timing; 222/226 tempos exact on a test stick, grids 1.3 ms median from rekordbox's | ✅ | All |
 | rekordbox's own grid and cues used when present (stick or LINK) | ✅ | All |
-| GRID ADJUST: SNAP GRID, SHIFT GRID (folds a synced jog nudge into the grid), reset | ✅ | All |
+| GRID ADJUST: SNAP GRID, SHIFT GRID (folds a synced jog nudge into the grid), reset; kept per track in seconds, so any sample rate | ✅ | All |
 | Waveforms: detail (zoomable, beat and bar markers) and full-track overview with needle search | ✅ | All |
 | Waveforms for other players: blue, RGB (PWV4/PWV5) and 3-band (PWV6/PWV7), fitted to rekordbox's | ✅ | All |
 | Analysis cache (a track is analysed once) | ✅ | All |

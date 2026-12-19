@@ -1315,10 +1315,10 @@ impl DeckApp {
         }
         let track_tags = audio.tags.clone();
         // A grid corrected by hand on an earlier run wins over the analysis.
-        let grids = grids::GridStore::open();
+        let mut grids = grids::GridStore::open();
         let grid_orig = beat_grid.clone();
-        let beat_grid = match grids.get(&path.to_string_lossy()) {
-            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g.clone()) }
+        let beat_grid = match grids.get(&path.to_string_lossy(), audio.sample_rate) {
+            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g) }
             None => beat_grid,
         };
         link_grid.store(Arc::new(beat_grid.clone()));
@@ -2445,7 +2445,7 @@ impl DeckApp {
         self.link_grid.store(Arc::new(self.beat_grid.clone()));
         self.serve_deck_grid();
         if let Some(g) = &self.beat_grid {
-            self.grids.set(&self.path.to_string_lossy(), g);
+            self.grids.set(&self.path.to_string_lossy(), g, self.audio.sample_rate);
             log::info!("grid: anchor {} frames, downbeat offset {}", g.anchor_sample, g.downbeat_offset);
         }
     }
@@ -3892,8 +3892,8 @@ impl DeckApp {
         self.stem_wave_key = None;
         self.waveform     = p.waveform;
         self.grid_orig    = p.beat_grid.clone();
-        self.beat_grid    = match self.grids.get(&self.path.to_string_lossy()) {
-            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g.clone()) }
+        self.beat_grid    = match self.grids.get(&self.path.to_string_lossy(), deck_sr) {
+            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g) }
             None => p.beat_grid,
         };
         // Keep the ProDJ Link sender's grid in step with the loaded track, so
@@ -4570,7 +4570,7 @@ impl DeckApp {
         let flags = UiFlags {
             key_lock: self.key_lock, jog_vinyl: self.settings.jog_vinyl, remain_mode: self.remain_mode, auto_cue: self.auto_cue, slip: self.slip,
             sync: self.link.sync.load(Ordering::Relaxed), master: self.link.master.load(Ordering::Relaxed), zoom_grid_mode: self.zoom_grid_mode,
-            grid_edited: self.grids.get(&self.path.to_string_lossy()).is_some(),
+            grid_edited: self.grids.contains(&self.path.to_string_lossy()),
             cue_set: self.cue_set,
             sync_offset: f32::from_bits(self.link.sync_offset.load(Ordering::Relaxed)),
             source_link: self.browser.on_link(), phase_ticks_view: self.phase_ticks_view,
@@ -4877,7 +4877,7 @@ impl DeckApp {
         let flags = UiFlags {
             key_lock: self.key_lock, jog_vinyl: self.settings.jog_vinyl, remain_mode: self.remain_mode, auto_cue: self.auto_cue, slip: self.slip,
             sync: self.link.sync.load(Ordering::Relaxed), master: self.link.master.load(Ordering::Relaxed), zoom_grid_mode: self.zoom_grid_mode,
-            grid_edited: self.grids.get(&self.path.to_string_lossy()).is_some(),
+            grid_edited: self.grids.contains(&self.path.to_string_lossy()),
             cue_set: self.cue_set,
             sync_offset: f32::from_bits(self.link.sync_offset.load(Ordering::Relaxed)),
             source_link: self.browser.on_link(), phase_ticks_view: self.phase_ticks_view,
@@ -7654,6 +7654,52 @@ mod anlz_grid_tests {
     /// stick's is remembered (plain, not in rekordbox's colour) and the
     /// stick's other cues keep their colours, comments and places; the
     /// stick's files are never written.
+    /// A grid set by hand (SHIFT GRID (CUE)) on a 44.1 kHz card stays on the
+    /// same beat when the deck next runs on a 48 kHz one: grids.json keeps
+    /// seconds, not frames at whatever rate the deck had.
+    #[test]
+    fn a_grid_set_by_hand_stays_on_the_beat_at_another_sample_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("t.wav");
+        super::stream_load_tests::wav(&wav, 48_000, 20.0, 0.0);
+        let store = dir.path().join("grids.json");
+        let load = |d: &mut DeckApp| {
+            let prep = Prep { deck_sr: d.audio.sample_rate, deck_ch: 2, auto_cue: true, auto_cue_level_db: -48.0,
+                              cache_dir: dir.path().join("cache"), link: None, load_gen: Arc::new(AtomicU64::new(0)), gen: 0,
+                              spawn: spawn::threads() };
+            let (tx, rx) = mpsc::channel();
+            DeckApp::prepare_local(prep, wav.clone(), None, &tx).unwrap();
+            drop(tx);
+            let Some(LoadMsg::Ready(p)) = rx.into_iter().next() else { panic!("loaded") };
+            d.apply_prepared(p).unwrap();
+        };
+        let card = |sr: u32| {
+            let mut d = deck_harness::deck_on(AudioHandle::open_test_at(deck_harness::track(1.0), deck_harness::SR, sr).unwrap());
+            d.grids = grids::GridStore::at(store.clone());
+            d
+        };
+        let beat_one = 6.25;   // seconds: where the DJ hears bar 1
+
+        let mut d = card(44_100);
+        assert_eq!(d.audio.sample_rate, 44_100);
+        load(&mut d);
+        d.beat_grid = Some(BeatGrid::new_constant(1_000, 124.0));   // the analysis, a little off
+        d.transport.cue_point = (beat_one * 44_100.0) as u64 * 2;
+        d.apply(Event::Ui(UiEvent::GridAdjust(input::GridAdjust::ShiftCue)));
+        drop(d);
+
+        let mut d = card(48_000);
+        assert_eq!(d.audio.sample_rate, 48_000);
+        load(&mut d);
+        let g = d.beat_grid.clone().expect("the hand-set grid");
+        let at = beat_one * 48_000.0;
+        let beat = g.beat_at_sample(at as u64, 48_000);
+        let off_frames = (beat - beat.round()) * 48_000.0 * 60.0 / g.bpm;
+        assert!(off_frames.abs() <= 1.5, "bar 1 is {off_frames:.1} frames off the beat it was set on");
+        assert_eq!((beat.round() as i64 + g.downbeat_offset as i64).rem_euclid(4), 0, "and it is still beat 1");
+        assert!(d.grids.contains(&wav.to_string_lossy()), "the deck shows the grid as edited");
+    }
+
     #[test]
     fn a_pad_set_over_a_stick_cue_is_remembered_plain() {
         use opendeck_rekordbox::fixtures::{dat_and_ext, pqtz, FxCue};
@@ -8272,7 +8318,9 @@ pub(crate) mod deck_harness {
         );
         // Each test deck its own cues.json: tests run side by side.
         static N: AtomicU64 = AtomicU64::new(0);
-        d.cues = cuestore::CueStore::at(dir.join(format!("cues-{}.json", N.fetch_add(1, Ordering::Relaxed))));
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        d.cues = cuestore::CueStore::at(dir.join(format!("cues-{n}.json")));
+        d.grids = grids::GridStore::at(dir.join(format!("grids-{n}.json")));
         d.tick();
         d
     }

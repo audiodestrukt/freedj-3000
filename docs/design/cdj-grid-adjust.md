@@ -180,6 +180,9 @@ regression does not need the emulator to show up:
 | SYNC off clears the hold and a pending nudge | `…::sync_off_clears_the_hold_and_forgets_a_pending_nudge` |
 | Closed loop settles on the held offset, from either side, with drift | `…::closed_loop_settles_on_the_held_offset` |
 | SHIFT GRID puts the heard point on a beat and keeps the bar | `grids::tests::shift_by_beats_puts_the_heard_point_on_the_beat` |
+| SHIFT GRID (CUE) is beat 1 when the anchor wraps | `grids::tests::shift_grid_cue_is_beat_one_when_the_anchor_wraps` |
+| A hand-set grid stays on the beat at another sample rate (44.1 → 48 kHz) | `anlz_grid_tests::a_grid_set_by_hand_stays_on_the_beat_at_another_sample_rate` |
+| Old `grids.json` entries (frames) read at the deck's rate, rewritten in seconds | `grids::tests::an_old_frames_entry_is_read_at_the_decks_rate_and_converted` |
 | Which keys light | `cdj3000::grid_key_tests::grid_keys_follow_the_units_rules` |
 | Only a new CUE reports a cue point (SNAP's signal) | `transport::tests::only_setting_a_new_cue_reports_cue_point` |
 | Broadcast derived without `brd`; the pin hears only its subnet | `prodj::sync_offset_tests::broadcast_is_derived_…`, `…::a_pinned_interface_hears_only_its_subnet` |
@@ -212,7 +215,10 @@ slow for the whole session, and SYNC could never lock: the phase walked about
 0.075 beat per master beat. The start-up track is now resampled to the device
 rate (`AudioHandle::open_inner`), as later loads already were. Grids
 hand-edited during such a session were saved in 48 kHz frames and are off on
-the next run.
+the next run.  Since 2026-12-19 `grids.json` keeps seconds (as rekordbox's
+PQTZ keeps milliseconds), so a change of rate can no longer move a saved grid;
+entries from before are read at the deck's rate and rewritten, and one saved
+at the wrong rate needs RESET.
 
 Still manual: the CDJ-side observation (which keys light, how far its grid
 moves) and the direction question above.

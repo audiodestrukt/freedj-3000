@@ -653,7 +653,13 @@ impl AudioHandle {
     /// through the same [`Render`] as the device callback.
     #[cfg(test)]
     pub fn open_test(samples: Vec<f32>, sr: u32) -> Result<Self> {
-        let h = Self::start(Some((samples, sr, 2)), TrackTags::default(), Box::new(PacedOut::realtime(48_000)))?;
+        Self::open_test_at(samples, sr, 48_000)
+    }
+
+    /// [`open_test`] on a stand-in device at `device_sr` (a 44.1 kHz card).
+    #[cfg(test)]
+    pub fn open_test_at(samples: Vec<f32>, sr: u32, device_sr: u32) -> Result<Self> {
+        let h = Self::start(Some((samples, sr, 2)), TrackTags::default(), Box::new(PacedOut::realtime(device_sr)))?;
         h.set_playing(false);
         Ok(h)
     }

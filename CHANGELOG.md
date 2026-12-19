@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A grid adjusted by hand stays on the beat when the deck runs at another sample rate.** `grids.json` kept beats as frames at whatever rate the deck had when you set them, so after a change of output (a 44.1 kHz card for a 48 kHz one, another machine) the grid sat about 9 % of the way into the track off where you put it. It now keeps seconds, as rekordbox keeps milliseconds, and converts on load. Entries already saved are read as before (frames at the deck's rate) and rewritten in seconds; one saved on a different rate is still off, and GRID ADJUST → RESET clears it.
+- **SHIFT GRID (CUE) makes the cue point beat 1 when the grid starts near the top of the track.** If the slide took the first beat before 0, the grid was wrapped a beat later and the cue point came out as beat 4 (or 2, 3) instead of 1.
+
 ## [1.0.2] — 2026-12-18
 
 SYNC holds steady on small, slow and Wi-Fi devices: no more slide-and-snap against a real XDJ, PLAY from a cue on the beat, late Wi-Fi copies of beats ignored; MENU → OUTPUT LATENCY lines a synced deck up with the master by ear; TrimUI handhelds in the release. Also carries 1.0.1, which was tagged but never published (GitHub's Mac runners never picked up its iOS and macOS jobs). The whole SYNC story: `docs/bugfixes/sync-stability.md`.
