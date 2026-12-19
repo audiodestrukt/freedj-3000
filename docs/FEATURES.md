@@ -23,7 +23,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | Any sample rate (44.1, 48, 96, 192 kHz…), converted to the output's rate on load; the same grid at every rate | ✅ | All |
 | Bit depth: WAV / AIFF 16, 24, 32-bit integer and 32 / 64-bit float; FLAC 16, 24 and 32-bit (FLAC 1.4+, bit-exact against `flac`); ALAC 16 and 24-bit (32-bit untested) | ✅ | All |
 | BROWSE a music folder; LOAD; LOAD PREVIOUS TRACK; TAG LIST; track INFO; cover art | ✅ | All |
-| BROWSE remembers its place: per source (home folder, each stick), across launches (saved as you move, no LOAD needed), BACK lands on the folder it left; a new stick does not take over the USB key | ✅ | All |
+| BROWSE remembers its place: per source (home folder, each stick), across launches (saved as you move, no LOAD needed; SOURCE or BROWSE after launch opens it, including a folder reached by BACK above the music folder), BACK lands on the folder it left; a new stick does not take over the USB key | ✅ | All |
 | SEARCH with the on-screen keyboard (CDJ-3000 skin; `/` on the desktop) | ✅ | All |
 | rekordbox USB sticks: export.pdb categories (ARTIST, ALBUM, TRACK, KEY, PLAYLIST, HISTORY, FOLDER), beat grids, memory and hot cues, preview waveforms, covers | ✅ | All |
 | USB drives plugged into the device (iOS: "USB: ADD DRIVE…" picker, remembered; Android: "All files access") | ✅ | iOS, And, D, Pi |
