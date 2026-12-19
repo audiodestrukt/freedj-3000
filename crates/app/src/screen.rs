@@ -926,7 +926,7 @@ pub(crate) fn draw_faceplate(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, 
 
     // ── Tempo fader: slot + silver handle at the live pitch ──────────────────
     let ft  = f.fader;
-    let pos = crate::input::speed_to_fader(snap.fader_speed, snap.tempo_range).clamp(0.0, 1.0);
+    let pos = snap.fader_drawn.unwrap_or_else(|| crate::input::speed_to_fader(snap.fader_speed, snap.tempo_range)).clamp(0.0, 1.0);
     let hy  = ft.max.y - pos * ft.height();
     fader_slot(p, ft);
     fader_knob(p, ctx, chrome, ft, hy);

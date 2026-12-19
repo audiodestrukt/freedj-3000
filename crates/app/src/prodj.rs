@@ -1329,6 +1329,13 @@ impl LinkState {
 
 /// Where a CDJ-3000 sends its Absolute Position packets: every device that
 /// has announced itself, except ourselves, each address once.
+/// SYNC's tempo: the speed that puts our track at the master's BPM.  Not
+/// limited to the deck's TEMPO RANGE (that limits the slider); up to WIDE's
+/// ±100 %.
+pub(crate) fn sync_tempo(master_bpm: f32, track_bpm: f32) -> f32 {
+    (master_bpm / track_bpm).clamp(0.01, 2.0)
+}
+
 fn position_targets(peers: &HashMap<u8, Ipv4Addr>, me: u8) -> Vec<Ipv4Addr> {
     let mut v: Vec<Ipv4Addr> = peers.iter().filter(|(p, _)| **p != me).map(|(_, a)| *a).collect();
     v.sort();
@@ -2145,8 +2152,11 @@ impl ProDjSender {
                         let grid = cur_grid.as_ref().unwrap();
                         let master_bpm = f32::from_bits(link.master_bpm.load(Ordering::Relaxed));
                         if master_bpm > 0.0 {
-                            // Tempo: set the fader so our effective BPM equals the master's.
-                            let want = (master_bpm / grid.bpm as f32).clamp(1.0 - 0.16, 1.0 + 0.16);
+                            // Tempo: our effective BPM equals the master's, whatever
+                            // the TEMPO RANGE (it limits the slider, not SYNC; this
+                            // was ±16 %, so a deck needing more played off the
+                            // master's BPM).  The deck's slider stays put.
+                            let want = sync_tempo(master_bpm, grid.bpm as f32);
                             let have = fader as f32;
                             let trimmed = want * (1.0 + phase.trim() as f32);
                             if (want - have).abs() > 0.0002 {
@@ -2697,6 +2707,16 @@ mod peer_phase_tests {
 
 #[cfg(test)]
 mod sync_offset_tests {
+    /// SYNC reaches the master's BPM past ±16 %: a 118 BPM track under a
+    /// 140 BPM master plays at 140 (it stopped at 136.9).
+    #[test]
+    fn sync_reaches_the_masters_bpm_past_16_percent() {
+        for (master, track) in [(140.0f32, 118.0f32), (128.0, 126.0), (100.0, 128.0), (174.0, 120.0)] {
+            let got = track * super::sync_tempo(master, track);
+            assert!((got - master).abs() < 0.01, "{track} under {master}: plays at {got}");
+        }
+    }
+
     use super::{phase_err, PhaseAct, SyncPhase};
     use super::{broadcast_for, heard_on};
     use std::net::{Ipv4Addr, SocketAddr};

@@ -153,6 +153,9 @@ pub struct DeckSnapshot<'a> {
     pub speed:        f32,
     /// Stable pitch-fader speed — what the TEMPO readout shows.
     pub fader_speed:  f32,
+    /// The tempo slider's own place when it is apart from the tempo (SYNC
+    /// has the tempo, or is waiting for pickup); None: at the tempo.
+    pub fader_drawn:  Option<f32>,
     /// Memory points (interleaved sample indices, sorted) — drawn as markers on
     /// the waveforms; CALL ◀▶ steps through them.
     pub memory_cues:  &'a [u64],
@@ -368,7 +371,7 @@ impl<'a> DeckSnapshot<'a> {
             perform_mode: crate::input::PerformMode::HotCue, perform_bank: 0, perform_delete: false,
             loop_active: false, loop_start: 0, loop_end: 0, loop_beats: 0.0, tempo_range: 10.0, quantize: false,
             quantize_beats: 1.0, beat_jump_beats: 16.0, reverse: false, slip_reverse: false, playhead_frac: 0.5,
-            slip_shadow: None, playing: false, speed: 1.0, fader_speed: 1.0, key_lock: false, jog_vinyl: false,
+            slip_shadow: None, playing: false, speed: 1.0, fader_speed: 1.0, fader_drawn: None, key_lock: false, jog_vinyl: false,
             remain_mode: true, auto_cue: false, slip: false, sync: false, master: false, zoom_grid_mode: false,
             grid_edited: false, cue_set: false, sync_offset: 0.0, source_link: false, phase_ticks_view: false,
             linked: false, master_player: 0, player: 1, link_addr: String::new(), ip_line: String::new(), link_peers: String::new(),

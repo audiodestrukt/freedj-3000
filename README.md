@@ -536,7 +536,9 @@ on an all-CDJ-3000 network.
 **Sync.** It listens on 50001 and 50002. SYNC follows the master's tempo and
 phase. MASTER hands over both ways with a real XDJ. While synced, a jog nudge
 is kept as a phase offset, as a CDJ does, until SYNC is pressed again or
-SHIFT GRID writes it into the grid.
+SHIFT GRID writes it into the grid.  As on a CDJ, a synced deck ignores its
+tempo slider (it reaches the master's BPM whatever its TEMPO RANGE), and with
+SYNC off the tempo holds until the slider passes it.
 
 **FOLLOW (a mirror of a real deck).** `--follow N` (or `OPENDECK_FOLLOW=N`;
 a plugin deck's saved `follow`, which Overdeck's `follow = N` sets) makes the

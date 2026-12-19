@@ -809,6 +809,16 @@ struct DeckApp {
 
     // Second beat grid — tempo controlled by Deck B on the MIDI controller.
     fader_speed:  Arc<AtomicU32>,  // f32 bits; pitch-fader speed (no jog nudge)
+    /// The tempo slider's own position (0 = top), apart from the tempo: a
+    /// synced deck ignores its slider, as a CDJ does, so the two part while
+    /// SYNC has the tempo, and after it until the slider is picked up.
+    fader_pos:    f32,
+    /// SYNC was on (and we not master) at the last look: see `sync_edge`.
+    fader_was_synced: bool,
+    /// SYNC let go with the slider elsewhere: the tempo holds until the
+    /// slider passes it (the CDJ's pickup).  The slider's last tempo, to see
+    /// it cross.
+    fader_pickup: Option<f32>,
     beat2_bpm:    Arc<AtomicU32>,  // f32 bits; BPM of the second grid
     beat2_player: Arc<AtomicU32>, // player number of the last Link beat sender
     beat2_bib:    Arc<AtomicU32>, // external deck's beat within its bar (1-4, 0=unknown)
@@ -1182,7 +1192,7 @@ fn make_snapshot<'a>(
         quantize:      f.quantize,
         quantize_beats: 1.0, beat_jump_beats: 16.0, reverse: false, slip_reverse: false, playhead_frac: 0.5,
         slip_shadow:   f.slip_shadow,
-        playing, speed, fader_speed,
+        playing, speed, fader_speed, fader_drawn: None,
         key_lock:      f.key_lock,
         jog_vinyl:     f.jog_vinyl,
         remain_mode:   f.remain_mode,
@@ -1262,6 +1272,7 @@ impl DeckApp {
         indicators:   Arc<surface::Indicators>,
         settings:     settings::Settings,
     ) -> Self {
+        let fader_pos0 = input::speed_to_fader(f32::from_bits(fader_speed.load(Ordering::Relaxed)), settings.tempo_range);
         let mut browser = Browser::new(browse_root.as_deref().unwrap_or(&path), std::sync::Arc::clone(&link));
         // A music folder named for this deck (the handhelds' launcher names
         // one) is the source from the start: the pad has no SOURCE button
@@ -1362,6 +1373,9 @@ impl DeckApp {
             dvs_last_speed:    0.0,
             dvs_fader_before:  1.0,
             dvs_jumps:         (0, 0),
+            fader_pos:        fader_pos0,
+            fader_was_synced: false,
+            fader_pickup:     None,
             fader_speed,
             beat2_bpm,
             beat2_player,
@@ -1549,10 +1563,18 @@ impl DeckApp {
                 // `delta` is tempo: +0.01 = 1 % faster.  The fader runs the
                 // other way (down = faster, 9897300), so the step is
                 // subtracted from its position.
-                let range = self.settings.tempo_range;
-                let step = delta / (2.0 * range);
-                let f = input::speed_to_fader(f32::from_bits(self.fader_speed.load(Ordering::Relaxed)), range);
-                self.apply(Event::Deck(ControlEvent::TempoFader { position: f - step }));
+                // It moves the tempo from where it is (not from the slider,
+                // which SYNC leaves behind), within the range; ignored while
+                // synced, as the slider is.
+                self.sync_edge();
+                if self.fader_synced() { log::debug!("tempo nudge ignored: SYNC has the tempo"); }
+                else {
+                    let range = self.settings.tempo_range;
+                    let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
+                    let s = (tempo + delta).clamp(1.0 - range, 1.0 + range);
+                    if self.fader_pickup.is_none() { self.fader_pos = input::speed_to_fader(s, range); }
+                    self.set_tempo(s);
+                }
             }
             Event::Deck(ControlEvent::JogModeToggle) => {
                 self.settings.jog_vinyl = !self.settings.jog_vinyl;
@@ -1867,11 +1889,27 @@ impl DeckApp {
                 self.transport.searched();   // no longer sitting on the cue
             }
             Event::Deck(ControlEvent::TempoFader { position }) => {
+                self.sync_edge();
+                self.fader_pos = position.clamp(0.0, 1.0);
                 let s = input::fader_to_speed(position, self.settings.tempo_range);
-                self.fader_speed.store(s.to_bits(), Ordering::Relaxed);
-                self.audio.speed_store(s);
-                // debug: host automation moves the fader every few ms.
-                log::debug!("tempo {:+.2}%", (s - 1.0) * 100.0);
+                if self.fader_synced() {
+                    // SYNC has the tempo: the slider moves, the tempo doesn't.
+                    log::debug!("tempo slider {:+.2}% ignored: SYNC has the tempo", (s - 1.0) * 100.0);
+                } else if let Some(last) = self.fader_pickup {
+                    // A tempo SYNC left past the slider's range is picked up at
+                    // the slider's end nearest it (it can never pass it).
+                    let r = self.settings.tempo_range;
+                    let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed)).clamp(1.0 - r, 1.0 + r);
+                    if (last - tempo) * (s - tempo) <= 0.0 || (s - tempo).abs() < 0.0005 {
+                        self.fader_pickup = None;
+                        log::info!("tempo slider picked up at {:+.2}%", (s - 1.0) * 100.0);
+                        self.set_tempo(s);
+                    } else {
+                        self.fader_pickup = Some(s);
+                    }
+                } else {
+                    self.set_tempo(s);
+                }
             }
             Event::Deck(ControlEvent::KeyShift { semitones }) => {
                 // KEY SHIFT: the key moves, the tempo does not (CDJ-3000:
@@ -2448,6 +2486,46 @@ impl DeckApp {
             self.grids.set(&self.path.to_string_lossy(), g, self.audio.sample_rate);
             log::info!("grid: anchor {} frames, downbeat offset {}", g.anchor_sample, g.downbeat_offset);
         }
+    }
+
+    /// The tempo, from the slider or a tempo key (not SYNC, which writes
+    /// `fader_speed` from the Link thread).
+    fn set_tempo(&mut self, s: f32) {
+        self.fader_speed.store(s.to_bits(), Ordering::Relaxed);
+        self.audio.speed_store(s);
+        // debug: host automation moves the fader every few ms.
+        log::debug!("tempo {:+.2}%", (s - 1.0) * 100.0);
+    }
+
+    /// SYNC has this deck's tempo: on, and following (not master).
+    fn fader_synced(&self) -> bool {
+        self.link.sync.load(Ordering::Relaxed) && !self.link.master.load(Ordering::Relaxed)
+    }
+
+    /// SYNC taking or letting go of the tempo, however it happened (the
+    /// key, DVS, a handoff).  Taking it, the slider stays where it is; letting
+    /// go, the tempo SYNC left holds and the slider must pass it first.
+    fn sync_edge(&mut self) {
+        let synced = self.fader_synced();
+        if synced == self.fader_was_synced { return; }
+        self.fader_was_synced = synced;
+        let range = self.settings.tempo_range;
+        if synced {
+            self.fader_pickup = None;
+        } else {
+            let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
+            let slider = input::fader_to_speed(self.fader_pos, range);
+            self.fader_pickup = ((slider - tempo).abs() >= 0.0005).then_some(slider);
+            if self.fader_pickup.is_some() {
+                log::info!("SYNC off: tempo holds at {:+.2}% until the slider ({:+.2}%) passes it", (tempo - 1.0) * 100.0, (slider - 1.0) * 100.0);
+            }
+        }
+    }
+
+    /// Where the screen draws the slider: its own place while it and the
+    /// tempo are apart, else at the tempo.
+    fn fader_drawn(&self) -> Option<f32> {
+        (self.fader_was_synced || self.fader_pickup.is_some()).then_some(self.fader_pos)
     }
 
     fn samples_per_beat(&self) -> Option<f64> {
@@ -3344,7 +3422,12 @@ impl DeckApp {
         if s == settings::Setting::About { self.about = true; log::info!("screen → ABOUT"); return; }
         let old_range = self.settings.tempo_range;
         self.settings.cycle(s, dir);
-        if s == settings::Setting::TempoRange {
+        if s == settings::Setting::TempoRange && self.fader_drawn().is_some() {
+            // The slider is apart from the tempo (SYNC has it, or waits for
+            // pickup): the tempo stays; the slider's tempo is the new range's.
+            if self.fader_pickup.is_some() { self.fader_pickup = Some(input::fader_to_speed(self.fader_pos, self.settings.tempo_range)); }
+            log::info!("tempo range {}: tempo kept (SYNC / pickup)", settings::Settings::range_label(self.settings.tempo_range));
+        } else if s == settings::Setting::TempoRange {
             // The fader stays put; the tempo follows the new range.
             let speed = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
             let speed = input::speed_after_range_change(speed, old_range, self.settings.tempo_range);
@@ -4400,6 +4483,7 @@ impl DeckApp {
             }
         }
         self.run_script();
+        self.sync_edge();
         self.browser.save_if_moved();
         self.dvs_tick();
         let frame_start = Instant::now();
@@ -4607,6 +4691,7 @@ impl DeckApp {
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
         snap.cols_visible = Self::cols_for(self.settings.skin, self.zoom_level);
+        snap.fader_drawn  = self.fader_drawn();
         fill_deck_settings(&mut snap, &self.settings, self.reverse, self.slip_reversing);
         snap.phrases      = &self.phrases;
         snap.divisions    = self.settings.divisions;
@@ -4907,6 +4992,7 @@ impl DeckApp {
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
         snap.cols_visible = Self::cols_for(self.settings.skin, self.zoom_level);
+        snap.fader_drawn  = (self.fader_was_synced || self.fader_pickup.is_some()).then_some(self.fader_pos);
         fill_deck_settings(&mut snap, &self.settings, self.reverse, self.slip_reversing);
         snap.phrases      = &self.phrases;
         snap.divisions    = self.settings.divisions;
@@ -8330,6 +8416,7 @@ pub(crate) mod deck_harness {
         /// audible position.
         pub fn tick(&mut self) {
             self.jog_idle();
+            self.sync_edge();
             let raw = self.audio.position.load(Ordering::Relaxed);
             let fl = self.audio.in_flight.load(Ordering::Relaxed);
             self.smoothed_pos = self.heard_pos(raw, fl);
@@ -9207,6 +9294,58 @@ mod deck_tests {
             let want = if d.settings.tempo_range >= 0.99 { 50.0 } else { d.settings.tempo_range * 50.0 };
             assert!((pct - want).abs() < 0.01, "tempo follows the range: {pct}% on {}", d.settings.tempo_range);
         }
+    }
+
+    /// The tester's report: SYNC moved the slider with the tempo, so on a
+    /// deck whose range wasn't the master's the slider fought SYNC and the
+    /// deck missed the BPM.  Now, as on a CDJ: a synced deck ignores its
+    /// slider (the screen draws it where it was left), and after SYNC the
+    /// tempo holds until the slider passes it, or reaches its end when SYNC
+    /// left the tempo past the range.
+    #[test]
+    fn a_synced_deck_ignores_its_slider_and_picks_it_up_after() {
+        let mut d = deck(5.0);
+        d.settings.tempo_range = 0.06;
+        d.send(C::TempoFader { position: 0.5 });
+        let tempo = |d: &DeckApp| f32::from_bits(d.fader_speed.load(Ordering::Relaxed));
+        let heard = |d: &DeckApp| f32::from_bits(d.audio.speed.load(Ordering::Relaxed));
+
+        // SYNC on: the master needs +10 %, past this deck's ±6 %.
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        d.fader_speed.store(1.10f32.to_bits(), Ordering::Relaxed);   // as the Link thread writes it
+        d.audio.speed_store(1.10);
+        assert_eq!(d.fader_drawn(), Some(0.5), "the slider stays where it was, not pinned at the end");
+
+        // The slider moves: the tempo doesn't, by any of the slider's routes.
+        d.send(C::TempoFader { position: 0.3 });
+        d.send(C::TempoNudge { delta: 0.01 });
+        d.apply(Event::Ui(UiEvent::CycleSetting(settings::Setting::TempoRange)));   // ±10 %
+        assert_eq!((tempo(&d), heard(&d)), (1.10, 1.10), "SYNC keeps the tempo");
+        assert_eq!(d.fader_drawn(), Some(0.3), "the slider is drawn where the hand left it");
+
+        // SYNC off: the tempo holds where SYNC left it.
+        d.link.sync.store(false, Ordering::Relaxed);
+        d.tick();
+        assert_eq!(tempo(&d), 1.10, "no jump to the slider (+4 %) on SYNC off");
+        d.send(C::TempoFader { position: 0.2 });                        // +6 %: not there yet
+        assert_eq!(tempo(&d), 1.10, "held until picked up");
+        d.send(C::TempoFader { position: 0.0 });                        // the slider's end, +10 %
+        assert!((tempo(&d) - 1.10).abs() < 1e-6 && d.fader_drawn().is_none(), "picked up at the end, which is the held tempo");
+        d.send(C::TempoFader { position: 0.25 });                       // now it's the slider's again
+        assert!((tempo(&d) - 1.05).abs() < 1e-6, "the slider has the tempo: {}", tempo(&d));
+
+        // Pickup by passing: SYNC leaves +2 %, the slider sits at -5 %.
+        d.send(C::TempoFader { position: 0.75 });
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        d.fader_speed.store(1.02f32.to_bits(), Ordering::Relaxed);
+        d.link.sync.store(false, Ordering::Relaxed);
+        d.tick();
+        d.send(C::TempoFader { position: 0.6 });                        // -2 %
+        assert_eq!(tempo(&d), 1.02, "below the held tempo: still held");
+        d.send(C::TempoFader { position: 0.35 });                       // +3 %: passed +2 %
+        assert!((tempo(&d) - 1.03).abs() < 1e-6, "passed it: the slider has the tempo ({})", tempo(&d));
     }
 
     // ── Loops and SLIP: the paths the tests above don't walk ────────────────
