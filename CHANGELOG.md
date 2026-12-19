@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.3] — 2026-12-18
+
+Two things from a tester's video (macOS, following a CDJ-3000 on WIDE): a synced deck ignores its tempo slider as a CDJ does and reaches the master's BPM past ±16 %, and BROWSE opens at the last folder after a restart again. Also hand-adjusted grids kept in seconds, so they hold at any sample rate.
+
 ### Fixed
 - **BROWSE opens at the last folder after a restart again** (a tester's report). Broken since 2026-11-14 (0.3.32): since then the browser lists nothing after launch until a source is picked, so replaying the saved place found no rows and stopped at the top, and picking SOURCE then saved that top over the real place. The saved place now waits for SOURCE / BROWSE and is replayed there. A folder reached by BACK above the music folder (music kept outside `~/Music`, or on Windows, where there is no `~/Music` to start in) is restored too; it was saved but never taken back. Tested through the real `browse.json` across two launches.
 - **SYNC hits the master's BPM whatever the TEMPO RANGE, and leaves the tempo slider alone** (a tester's report: the slider moved with SYNC and the deck missed the BPM when the ranges differed). As on a CDJ: while synced the slider is ignored (the screen draws it where the hand left it, not dragged along with the tempo); with SYNC off the tempo holds where SYNC left it until the slider passes it (or reaches its end, when SYNC left the tempo past the range). Before, every slider move (screen, MIDI, HID, the handhelds' tempo keys) set the tempo at once and SYNC pulled it back, so a synced deck wobbled off the master; the tempo keys stepped from a slider SYNC had pinned at the end of a short range; and SYNC stopped at ±16 %, so a deck that needed more (a 118 BPM track under a 140 BPM master) played off the master's BPM. TEMPO RANGE while synced keeps the tempo.
