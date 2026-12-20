@@ -21,6 +21,8 @@
 //! [`KEEPALIVE`], so a deck knows where to send its LEDs before the first
 //! control moves, and finds a hub that restarted.
 
+pub mod s2;
+
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 

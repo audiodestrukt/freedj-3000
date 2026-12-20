@@ -21,6 +21,12 @@ name = "dj2go-emu"
 path = "src/bin/dj2go-emu.rs"
 required-features = ["cli"]
 
+# Watch a Traktor Kontrol S2 MK2 through the decoder (Linux).
+[[bin]]
+name = "s2-probe"
+path = "src/bin/s2-probe.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 # The hub program itself: reads the controller through midir.  The decks only
