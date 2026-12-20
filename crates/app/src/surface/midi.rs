@@ -43,6 +43,18 @@ pub struct MidiSurface {
     udp: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     net: Option<Net>,
+    /// `[surface.midi] hid`: a HID controller translated to MIDI here.
+    hid: Option<String>,
+    #[cfg(target_os = "linux")]
+    hid_dev: Option<HidDev>,
+}
+
+/// An open S2 MK2: its lamps' writer, and whether its reader still runs.
+#[cfg(target_os = "linux")]
+struct HidDev {
+    writer: opendeck_midihub::s2::hidraw::Writer,
+    lamps: opendeck_midihub::s2::Lamps,
+    alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The UDP side of a hub-fed surface.
@@ -81,17 +93,20 @@ impl MidiSurface {
     pub fn new(s: Surface, deck: Deck, tx: Sender<Event>, ind: Arc<Indicators>) -> Self {
         let port = s.midi.as_ref().map(|m| m.port.clone()).unwrap_or_default();
         let udp = s.midi.as_ref().and_then(|m| m.udp.clone());
+        let hid = s.midi.as_ref().and_then(|m| m.hid.clone());
         let mapper = Mapper::new(&s, deck);
         let leds = s.led.iter().filter(|l| l.deck.is_none_or(|d| d == deck)).cloned().collect::<Vec<_>>();
         let led_state = vec![None; leds.len()];
         MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
-            udp, #[cfg(not(target_arch = "wasm32"))] net: None }
+            udp, #[cfg(not(target_arch = "wasm32"))] net: None,
+            hid, #[cfg(target_os = "linux")] hid_dev: None }
     }
 
     /// Connect if the port is there and we are not; drop a connection whose
     /// port has gone.
     pub fn reconcile(&mut self, available: &[String]) {
         if self.udp.is_some() { self.listen_udp(); return; }
+        if self.hid.is_some() { self.open_hid(); return; }
         if let Some(cur) = &self.connected_to {
             if !available.iter().any(|n| n == cur) {
                 log::warn!("surface {}: {cur} unplugged", self.name);
@@ -153,6 +168,60 @@ impl MidiSurface {
     #[cfg(target_arch = "wasm32")]
     fn listen_udp(&mut self) {}
 
+    /// Find and open the HID controller (the S2 MK2), or notice it gone.
+    /// Its reports are decoded to MIDI on a thread of its own and go
+    /// through the same mapper as a port's messages.
+    #[cfg(target_os = "linux")]
+    fn open_hid(&mut self) {
+        use opendeck_midihub::s2::{hidraw, Decoder, Lamps, PID, VID};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if let Some(d) = &self.hid_dev {
+            if d.alive.load(Ordering::Relaxed) { return; }
+            log::warn!("surface {}: S2 MK2 unplugged", self.name);
+            self.hid_dev = None; self.connected_to = None;
+            self.led_state.iter_mut().for_each(|s| *s = None);
+        }
+        let Some(path) = hidraw::find(VID, PID) else {
+            if !self.announced_missing { log::info!("surface {}: no Traktor Kontrol S2 MK2 (USB 17CC:1320) yet", self.name); self.announced_missing = true; }
+            return;
+        };
+        let (mut rd, writer) = match hidraw::open(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                if !self.announced_missing {
+                    log::warn!("surface {}: cannot open {}: {e} (needs read/write on it: docs/hardware/control-surfaces.md, S2 MK2)", self.name, path.display());
+                    self.announced_missing = true;
+                }
+                return;
+            }
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let (mapper, tx, sname, alive2) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&alive));
+        let spawned = std::thread::Builder::new().name(format!("surface-hid-{}", self.name)).spawn(move || {
+            let mut dec = Decoder::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = rd.next(&mut buf) {
+                for msg in dec.report(&buf[..n]) {
+                    log::debug!("midi rx [{sname}] s2: {:02X?}", msg);
+                    let evs = { let Ok(mut m) = mapper.lock() else { continue }; decode(&mut m, &msg) };
+                    for ev in evs { if tx.send(ev).is_err() { alive2.store(false, Ordering::Relaxed); return; } }
+                }
+            }
+            alive2.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() { return; }
+        log::info!("surface {}: Traktor Kontrol S2 MK2 on {}", self.name, path.display());
+        self.connected_to = Some(path.display().to_string());
+        self.announced_missing = false;
+        self.led_state.iter_mut().for_each(|s| *s = None);
+        self.hid_dev = Some(HidDev { writer, lamps: Lamps::new(), alive });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_hid(&mut self) {
+        if !self.announced_missing { log::warn!("surface {}: hid = \"s2\" reads hidraw, Linux only for now", self.name); self.announced_missing = true; }
+    }
+
     /// The UDP address a hub-fed surface listens on (tests bind port 0).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn udp_addr(&self) -> Option<std::net::SocketAddr> { self.net.as_ref()?.sock.local_addr().ok() }
@@ -197,6 +266,16 @@ impl MidiSurface {
 
     /// Send any LED whose state changed.
     pub fn refresh_leds(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.hid_dev.is_some() {
+            let msgs = self.led_changes();
+            let Some(d) = &mut self.hid_dev else { return };
+            for m in msgs { d.lamps.midi(&m); }
+            for r in d.lamps.reports() {
+                if let Err(e) = d.writer.send(&r) { log::debug!("surface {}: lamps: {e}", self.name); }
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(net) = &self.net {
             let hub = net.hub.lock().ok().and_then(|h| *h);
@@ -466,5 +545,79 @@ mod hub_tests {
         assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\n").is_err());
         assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\nport = \"a\"\nudp = \":7000\"\n").is_err());
         assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\nudp = \":7000\"\n").is_ok());
+    }
+}
+
+/// The S2 MK2, report to deck event: its HID reports through the decoder
+/// and the `s2` preset, as the surface thread runs them.
+#[cfg(test)]
+mod s2_tests {
+    use super::*;
+    use super::super::config::SurfaceFile;
+    use crate::input::ControlEvent as CE;
+    use opendeck_midihub::s2::Decoder;
+
+    fn s2(deck: Deck) -> Mapper {
+        let text = super::super::PRESETS.iter().find(|(n, _)| *n == "s2").unwrap().1;
+        Mapper::new(&SurfaceFile::parse(text).unwrap().surface[0], deck)
+    }
+    fn short() -> Vec<u8> { let mut r = vec![0u8; 17]; r[0] = 1; r }
+    fn long() -> Vec<u8> { let mut r = vec![0u8; 51]; r[0] = 2; r }
+    fn run(m: &mut Mapper, d: &mut Decoder, r: &[u8]) -> Vec<CE> {
+        d.report(r).iter().flat_map(|msg| decode(m, msg)).filter_map(|e| match e { Event::Deck(c) => Some(c), _ => None }).collect()
+    }
+
+    #[test]
+    fn play_cue_and_pads_reach_their_own_deck() {
+        let (mut a, mut b) = (s2(Deck::A), s2(Deck::B));
+        let (mut da, mut db) = (Decoder::new(), Decoder::new());
+        let mut r = short();
+        r[0x0B] = 0x01;                                  // PLAY A, the first thing touched
+        assert!(matches!(run(&mut a, &mut da, &r)[..], [CE::PlayPause]));
+        assert!(run(&mut b, &mut db, &r).is_empty(), "deck B ignores deck A's PLAY");
+        r[0x0B] = 0x02;                                  // PLAY up, CUE A down
+        assert!(matches!(run(&mut a, &mut da, &r)[..], [CE::Cue { pressed: true }]));
+        r[0x0B] = 0; r[0x09] = 0x01;                     // CUE A up, PLAY B down
+        assert!(matches!(run(&mut a, &mut da, &r)[..], [CE::Cue { pressed: false }]));
+        assert!(matches!(run(&mut b, &mut db, &{ let mut x = short(); x[0x09] = 0x01; x })[..], [CE::PlayPause]));
+    }
+
+    /// One turn of the platter (~1024 ticks, measured 1008 by hand on the
+    /// unit) is 1.8 s of jog, 90 of the deck's ticks, however the reports
+    /// slice it; a still wheel whose timestamp runs on sends nothing.
+    #[test]
+    fn one_turn_of_the_jog_is_ninety_deck_ticks() {
+        let mut a = s2(Deck::A);
+        let mut d = Decoder::new();
+        let mut r = short();
+        r[3] = 0x11; r[4] = 0x22;
+        assert!(run(&mut a, &mut d, &r).is_empty());
+        let mut total = 0;
+        let mut pos: u8 = 0;
+        for i in 0..256 {                                // 1024 ticks, 4 per report
+            pos = pos.wrapping_add(4);
+            r[1] = pos;
+            r[3] = (i as u8).wrapping_mul(7); r[4] = 0x22;   // the timestamp runs
+            for e in run(&mut a, &mut d, &r) { if let CE::JogDelta { delta, .. } = e { total += delta; } }
+        }
+        assert!((88..=92).contains(&total), "one turn = {total} deck ticks");
+        r[3] = 0x99;                                     // only the timestamp moves
+        assert!(run(&mut a, &mut d, &r).is_empty());
+    }
+
+    #[test]
+    fn the_tempo_fader_spans_its_twelve_bits() {
+        let mut a = s2(Deck::A);
+        let mut d = Decoder::new();
+        let pos = |a: &mut Mapper, d: &mut Decoder, v: u16| {
+            let mut r = long();
+            r[0x07..0x09].copy_from_slice(&v.to_le_bytes());
+            run(a, d, &r).into_iter().find_map(|e| match e { CE::TempoFader { position } => Some(position), _ => None })
+        };
+        let lo = pos(&mut a, &mut d, 4).unwrap();         // the ends the unit reached: 4 and 4082
+        let hi = pos(&mut a, &mut d, 4082).unwrap();
+        let mid = pos(&mut a, &mut d, 2048).unwrap();
+        assert!(lo.min(hi) < 0.01 && lo.max(hi) > 0.99, "{lo} {hi}");
+        assert!((mid - 0.5).abs() < 0.01, "{mid}");
     }
 }

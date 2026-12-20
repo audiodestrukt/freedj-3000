@@ -34,6 +34,7 @@ use std::time::Duration;
 /// Built-in surface definitions, compiled in.
 pub const PRESETS: &[(&str, &str)] = &[
     ("dj2go", include_str!("../../surfaces/dj2go.toml")),
+    ("s2",    include_str!("../../surfaces/s2.toml")),
 ];
 
 /// Deck state the surfaces mirror on their LEDs.  `DeckApp` stores a fresh
@@ -216,23 +217,23 @@ mod tests {
         std::fs::write(&user, pad).unwrap();
         let f = load(Some(&user));
         let names: Vec<&str> = f.surface.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["dj2go", "pad"]);
+        assert_eq!(names, ["dj2go", "s2", "pad"]);
 
         let mine = "[[surface]]\nname = \"dj2go\"\n[surface.midi]\nport = \"My DJ2Go\"\n\
                     [[surface.button]]\nnote = 2\naction = \"cue\"\n";
         std::fs::write(&user, mine).unwrap();
         let f = load(Some(&user));
-        assert_eq!(f.surface.len(), 1, "replaced, not added");
+        assert_eq!(f.surface.len(), PRESETS.len(), "replaced, not added");
         assert_eq!(f.surface[0].midi.as_ref().unwrap().port, "My DJ2Go");
         assert_eq!(f.surface[0].button.len(), 1);
 
         std::fs::write(&user, "[[surface]]\nname = \"broken\"\n").unwrap();
         let f = load(Some(&user));
-        assert_eq!(f.surface.len(), 1, "the preset still works");
+        assert_eq!(f.surface.len(), PRESETS.len(), "the presets still work");
         assert_eq!(f.surface[0].midi.as_ref().unwrap().port, "DJ2Go");
 
         let f = load(Some(&dir.path().join("missing.toml")));
-        assert_eq!(f.surface.len(), 1, "a missing file: just the presets");
+        assert_eq!(f.surface.len(), PRESETS.len(), "a missing file: just the presets");
     }
 
     #[test]

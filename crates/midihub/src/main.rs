@@ -17,9 +17,12 @@ const USAGE: &str = "\
 opendeck-hub: send one MIDI controller to several decks over UDP
 
   opendeck-hub --midi NAME --to HOST[:PORT] [--to HOST[:PORT] ...] [--bind ADDR]
+  opendeck-hub --hid s2 --to ...
   opendeck-hub --list
 
   --midi NAME   part of the controller's MIDI port name (default: DJ2Go)
+  --hid s2      a Traktor Kontrol S2 MK2 instead (HID, Linux): sent as the
+                MIDI of OpenDeck's s2 preset (decks: like = \"s2\")
   --to HOST     a deck or mixer listening with [surface.midi] udp = \":7000\"
                 (port 7000 when left out); give one --to per device
   --bind ADDR   the hub's own address (default: any interface, any port)
@@ -34,6 +37,7 @@ fn main() {
     let mut to = Vec::new();
     let mut bind = "0.0.0.0:0".to_string();
     let mut verbose = false;
+    let mut hid = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -42,6 +46,10 @@ fn main() {
                 let spec = args.next().unwrap_or_else(|| die("--to needs an address"));
                 to.push(resolve(&spec).unwrap_or_else(|e| die(&format!("--to {spec}: {e}"))));
             }
+            "--hid" => match args.next().as_deref() {
+                Some("s2") => hid = true,
+                other => die(&format!("--hid {}: the one known is s2 (Traktor Kontrol S2 MK2)", other.unwrap_or(""))),
+            },
             "--bind" => bind = args.next().unwrap_or_else(|| die("--bind needs an address")),
             "--list" => { list(); return; }
             "-v" | "--verbose" => verbose = true,
@@ -55,6 +63,7 @@ fn main() {
     eprintln!("opendeck-hub: {} → {}", midi,
         hub.targets().iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
     let hub = Arc::new(hub);
+    if hid { run_s2(hub, verbose); }
 
     // LEDs: whatever the decks send goes out to the controller.
     let out: Arc<Mutex<Option<MidiOutputConnection>>> = Arc::new(Mutex::new(None));
@@ -143,3 +152,60 @@ fn die(msg: &str) -> ! {
     eprintln!("opendeck-hub: {msg}");
     std::process::exit(2)
 }
+
+/// `--hid s2`: the S2 MK2's reports, decoded to the s2 preset's MIDI, to
+/// every deck; their lamps back to its output reports.  Re-found every two
+/// seconds while it is away.
+#[cfg(target_os = "linux")]
+fn run_s2(hub: Arc<Hub>, verbose: bool) -> ! {
+    use opendeck_midihub::s2::{hidraw, Decoder, Lamps, PID, VID};
+    let lamps: Arc<Mutex<(Lamps, Option<hidraw::Writer>)>> = Arc::new(Mutex::new((Lamps::new(), None)));
+    {
+        let (hub, lamps) = (hub.try_clone().expect("socket"), Arc::clone(&lamps));
+        std::thread::spawn(move || loop {
+            let msgs = hub.recv_return(Duration::from_millis(500));
+            let mut g = lamps.lock().unwrap();
+            let (l, w) = &mut *g;
+            for m in &msgs { if verbose { eprintln!("led  {m:02X?}"); } l.midi(m); }
+            if let Some(w) = w.as_mut() { for r in l.reports() { let _ = w.send(&r); } }
+        });
+    }
+    {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || loop { hub.keepalive(); std::thread::sleep(KEEPALIVE); });
+    }
+    let mut announced = false;
+    loop {
+        let Some(path) = hidraw::find(VID, PID) else {
+            if !announced { eprintln!("opendeck-hub: no Traktor Kontrol S2 MK2 yet"); announced = true; }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let (mut rd, w) = match hidraw::open(&path) {
+            Ok(p) => p,
+            Err(e) => { if !announced { eprintln!("opendeck-hub: {}: {e}", path.display()); announced = true; } std::thread::sleep(Duration::from_secs(2)); continue; }
+        };
+        eprintln!("opendeck-hub: S2 MK2 on {}", path.display());
+        announced = false;
+        {
+            let mut g = lamps.lock().unwrap();
+            g.0 = Lamps::new();   // every lamp written again
+            g.1 = Some(w);
+            let (l, w) = &mut *g;
+            if let Some(w) = w.as_mut() { for r in l.reports() { let _ = w.send(&r); } }
+        }
+        let mut dec = Decoder::new();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = rd.next(&mut buf) {
+            for m in dec.report(&buf[..n]) {
+                if verbose { eprintln!("s2   {m:02X?}"); }
+                hub.forward(&m);
+            }
+        }
+        eprintln!("opendeck-hub: S2 MK2 unplugged");
+        lamps.lock().unwrap().1 = None;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_s2(_hub: Arc<Hub>, _verbose: bool) -> ! { die("--hid s2 reads hidraw: Linux only for now") }

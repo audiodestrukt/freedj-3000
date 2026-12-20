@@ -53,6 +53,9 @@ pub struct MidiTransport {
     /// Instead of a port: listen for opendeck-hub's MIDI on this UDP address
     /// (`":7000"`, `"0.0.0.0:7000"`), and send LEDs back to the hub.
     pub udp: Option<String>,
+    /// Instead of a port: a HID controller OpenDeck translates to MIDI
+    /// itself.  `"s2"`: the Traktor Kontrol S2 MK2 (Linux).
+    pub hid: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +260,12 @@ pub enum Indicator {
     Vinyl,
     /// Another player is on the Link network.
     Linked,
-    HotCue0, HotCue1, HotCue2, HotCue3, HotCue4, HotCue5, HotCue6, HotCue7,
+    // `hot_cue_0` is how docs/hardware/control-surfaces.md spells them;
+    // `hot_cue0` is serde's own spelling, kept for files already written.
+    #[serde(alias = "hot_cue_0")] HotCue0, #[serde(alias = "hot_cue_1")] HotCue1,
+    #[serde(alias = "hot_cue_2")] HotCue2, #[serde(alias = "hot_cue_3")] HotCue3,
+    #[serde(alias = "hot_cue_4")] HotCue4, #[serde(alias = "hot_cue_5")] HotCue5,
+    #[serde(alias = "hot_cue_6")] HotCue6, #[serde(alias = "hot_cue_7")] HotCue7,
     /// This surface's own SHIFT is held.
     Shift,
     /// Always on (a power light).
@@ -498,12 +506,11 @@ impl SurfaceFile {
             let is_i2c = s.i2c.is_some();
             if is_midi == is_i2c { return err(s, "needs exactly one of [surface.midi] or [surface.i2c]".into()); }
             if let Some(m) = &s.midi {
-                match (m.port.is_empty(), &m.udp) {
-                    (true, None) => return err(s, "[surface.midi] needs a port (or udp for opendeck-hub)".into()),
-                    (false, Some(_)) => return err(s, "[surface.midi] sets both port and udp — pick one".into()),
-                    (_, Some(u)) if u.trim().is_empty() => return err(s, "[surface.midi] udp is empty".into()),
-                    _ => {}
-                }
+                let sources = usize::from(!m.port.is_empty()) + usize::from(m.udp.is_some()) + usize::from(m.hid.is_some());
+                if sources == 0 { return err(s, "[surface.midi] needs a port (or udp for opendeck-hub, or hid)".into()); }
+                if sources > 1 { return err(s, "[surface.midi] sets more than one of port, udp and hid — pick one".into()); }
+                if m.udp.as_ref().is_some_and(|u| u.trim().is_empty()) { return err(s, "[surface.midi] udp is empty".into()); }
+                if let Some(h) = &m.hid { if h != "s2" { return err(s, format!("[surface.midi] hid = {h:?}: the one known is \"s2\" (Traktor Kontrol S2 MK2)")); } }
             }
             if let Some(i) = &s.i2c {
                 if i.poll_hz == 0 || i.poll_hz > 5000 { return err(s, format!("poll_hz {} must be 1–5000", i.poll_hz)); }

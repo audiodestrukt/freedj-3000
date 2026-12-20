@@ -107,8 +107,10 @@ const BOTTOM_LEN: usize = 33;
 fn rel7(d: i32) -> u8 { if d >= 0 { d.min(63) as u8 } else { (128 + d.max(-63)) as u8 } }
 fn u16le(r: &[u8], at: usize) -> Option<u16> { Some(u16::from_le_bytes([*r.get(at)?, *r.get(at + 1)?])) }
 
-/// Reports in, MIDI out.  The first report of each kind only sets the
-/// baseline: nothing fires for a button held or a fader parked at power-on.
+/// Reports in, MIDI out.  The S2 sends nothing while idle, so its first
+/// report is already a change: buttons start released (a press that wakes
+/// it fires), every fader and knob reports where it is, and the jogs and
+/// encoders, which only count, take it as their starting point.
 #[derive(Default)]
 pub struct Decoder {
     short: Option<Vec<u8>>,
@@ -123,7 +125,12 @@ impl Decoder {
         let mut out = Vec::new();
         match r.first() {
             Some(&SHORT) if r.len() >= 16 => {
-                if let Some(prev) = &self.short {
+                let prev = self.short.get_or_insert_with(|| {
+                    let mut p = r.to_vec();
+                    p[9..16].fill(0);   // released
+                    p
+                });
+                {
                     for &(byte, mask, ch, note) in BUTTONS {
                         let (was, is) = (prev[byte] & mask != 0, r[byte] & mask != 0);
                         if was != is { out.push(if is { vec![0x90 | ch, note, 0x7F] } else { vec![0x80 | ch, note, 0] }); }
@@ -140,7 +147,9 @@ impl Decoder {
                 self.short = Some(r.to_vec());
             }
             Some(&LONG) if r.len() >= 0x33 => {
-                if let Some(prev) = &self.long {
+                let first = self.long.is_none();
+                let prev = self.long.get_or_insert_with(|| r.to_vec());
+                {
                     for &(byte, high, ch, cc) in ENCODERS {
                         let nib = |b: u8| if high { b >> 4 } else { b & 0x0F };
                         let d = ((i32::from(nib(r[byte])) - i32::from(nib(prev[byte])) + 8).rem_euclid(16)) - 8;
@@ -150,12 +159,12 @@ impl Decoder {
                         let (Some(was), Some(is)) = (u16le(prev, at), u16le(r, at)) else { continue };
                         let is = is.min(4095);
                         if cc == 0xFF {
-                            if was.min(4095) == is { continue; }
+                            if was.min(4095) == is && !first { continue; }
                             let bend = u16::from(is) << 2;   // 0..16380, sent as 14 bits
                             out.push(vec![0xE0 | ch, (bend & 0x7F) as u8, (bend >> 7) as u8]);
                         } else {
                             let (a, b) = ((was.min(4095) >> 5) as u8, (is >> 5) as u8);
-                            if a != b { out.push(vec![0xB0 | ch, cc, b]); }
+                            if a != b || first { out.push(vec![0xB0 | ch, cc, b]); }
                         }
                     }
                 }
@@ -256,21 +265,32 @@ mod tests {
     fn short() -> Vec<u8> { let mut r = vec![0u8; 22]; r[0] = SHORT; r }
     fn long() -> Vec<u8> { let mut r = vec![0u8; 64]; r[0] = LONG; r }
 
+    /// The S2 is silent while idle, so its first report is a real change:
+    /// the first press after plugging in fires (on the unit, PLAY A as the
+    /// first thing touched was lost when the first report was only a
+    /// baseline), and the faders say where they are.
     #[test]
-    fn the_first_report_is_only_the_baseline() {
+    fn the_first_report_counts() {
         let mut d = Decoder::new();
         let mut r = short();
-        r[0x0B] = 0x01;                     // PLAY A held at power-on
-        assert!(d.report(&r).is_empty());
+        r[1] = 200;                         // the jog somewhere: no movement from that
+        r[0x0B] = 0x01;                     // PLAY A: the first thing touched
+        assert_eq!(d.report(&r), vec![vec![0x90, 1, 0x7F]]);
         assert!(d.report(&r).is_empty(), "still held: nothing");
         r[0x0B] = 0;
         assert_eq!(d.report(&r), vec![vec![0x80, 1, 0]], "released");
+        let mut l = long();
+        l[0x05..0x07].copy_from_slice(&4095u16.to_le_bytes());
+        let got = d.report(&l);
+        assert!(got.contains(&vec![0xB2, 1, 127]), "the crossfader where it is: {got:?}");
+        assert_eq!(got.iter().filter(|m| m[0] & 0xF0 == 0xB0 && m[1] == 4 && m[0] & 0x0F == 2).count(), 0, "browse doesn't move");
+        assert!(d.report(&l).is_empty());
     }
 
     #[test]
     fn buttons_by_deck() {
         let mut d = Decoder::new();
-        d.report(&short());
+        assert!(d.report(&short()).is_empty(), "nothing pressed");
         let mut r = short();
         r[0x0B] = 0x01 | 0x02;              // PLAY A, CUE A
         r[0x09] = 0x04;                     // SYNC B
@@ -303,7 +323,7 @@ mod tests {
         r[0x07..0x09].copy_from_slice(&2048u16.to_le_bytes());
         r[0x05..0x07].copy_from_slice(&0u16.to_le_bytes());
         r[0x02] = 0x0F;                     // browse nibble 15
-        d.report(&r);
+        d.report(&r);                       // (each fader where it is)
         r[0x07..0x09].copy_from_slice(&4095u16.to_le_bytes());
         r[0x05..0x07].copy_from_slice(&4095u16.to_le_bytes());   // crossfader to the right
         r[0x02] = 0x01;                     // 15 → 1 = +2 across the wrap

@@ -1,0 +1,378 @@
+# Native Instruments Traktor Kontrol S2 MK2 — USB HID, built-in preset.
+#
+# The S2 MK2 has no MIDI mode: OpenDeck reads its HID reports and turns them
+# into MIDI of its own (crates/midihub/src/s2.rs has the table), which this
+# preset maps.  Channel 0 is deck A, channel 1 deck B, channel 2 the shared
+# controls.  Like the DJ2Go, each control is tagged with its deck and the app
+# listens to the half it runs as (--deck A|B).  The S2's mixer half
+# (channel faders, EQ, crossfader, cue mix) is for a mixer: through
+# opendeck-hub --hid s2, Overdeck takes it.
+#
+# Copy this into your controllers.toml under the same name to change it.
+
+[[surface]]
+name = "s2"
+
+[surface.midi]
+hid = "s2"
+
+# ── Deck A ───────────────────────────────────────────────────────────────────────
+[[surface.button]]
+note = 1
+channel = 0
+action = "play_pause"
+deck = "A"
+
+[[surface.button]]
+note = 2
+channel = 0
+action = "cue"
+deck = "A"
+
+[[surface.button]]
+note = 3
+channel = 0
+action = "sync"
+deck = "A"
+
+[[surface.button]]
+note = 4
+channel = 0
+action = "shift"
+deck = "A"
+
+[[surface.button]]
+note = 9
+channel = 0
+action = "loop_in"
+deck = "A"
+
+[[surface.button]]
+note = 10
+channel = 0
+action = "loop_out"
+deck = "A"
+
+[[surface.button]]
+note = 16
+channel = 0
+action = "load"
+deck = "A"
+
+[[surface.button]]
+note = 15
+channel = 0
+action = "jog_touch"
+deck = "A"
+
+[[surface.button]]
+note = 5
+channel = 0
+action = "hot_cue"
+slot = 0
+deck = "A"
+
+[[surface.button]]
+note = 6
+channel = 0
+action = "hot_cue"
+slot = 1
+deck = "A"
+
+[[surface.button]]
+note = 7
+channel = 0
+action = "hot_cue"
+slot = 2
+deck = "A"
+
+[[surface.button]]
+note = 8
+channel = 0
+action = "hot_cue"
+slot = 3
+deck = "A"
+
+[[surface.encoder]]
+cc = 1
+channel = 0
+action = "jog"
+scale = 0.088           # ~1024 ticks a turn (measured: 1008 for a hand-turned one) → 90, 1.8 s a turn
+deck = "A"
+
+[[surface.fader]]
+pitch_bend = true
+channel = 0
+bend_range = [-8192, 8188]
+center_detent = false
+action = "tempo"
+deck = "A"
+
+[[surface.led]]
+note = 1
+channel = 0
+on = 127
+off = 8
+shows = "playing"
+blink_on = "paused"
+deck = "A"
+
+[[surface.led]]
+note = 2
+channel = 0
+on = 127
+off = 8
+shows = "cue"
+blink_on = "cue_settable"
+deck = "A"
+
+[[surface.led]]
+note = 3
+channel = 0
+on = 127
+off = 8
+shows = "sync"
+deck = "A"
+
+[[surface.led]]
+note = 4
+channel = 0
+on = 127
+off = 8
+shows = "shift"
+deck = "A"
+
+[[surface.led]]
+note = 9
+channel = 0
+on = 127
+off = 8
+shows = "loop"
+deck = "A"
+
+[[surface.led]]
+note = 10
+channel = 0
+on = 127
+off = 8
+shows = "loop"
+deck = "A"
+
+[[surface.led]]
+note = 5
+channel = 0
+on = 127
+off = 8
+shows = "hot_cue_0"
+deck = "A"
+
+[[surface.led]]
+note = 6
+channel = 0
+on = 127
+off = 8
+shows = "hot_cue_1"
+deck = "A"
+
+[[surface.led]]
+note = 7
+channel = 0
+on = 127
+off = 8
+shows = "hot_cue_2"
+deck = "A"
+
+[[surface.led]]
+note = 8
+channel = 0
+on = 127
+off = 8
+shows = "hot_cue_3"
+deck = "A"
+
+
+# ── Deck B ───────────────────────────────────────────────────────────────────────
+[[surface.button]]
+note = 1
+channel = 1
+action = "play_pause"
+deck = "B"
+
+[[surface.button]]
+note = 2
+channel = 1
+action = "cue"
+deck = "B"
+
+[[surface.button]]
+note = 3
+channel = 1
+action = "sync"
+deck = "B"
+
+[[surface.button]]
+note = 4
+channel = 1
+action = "shift"
+deck = "B"
+
+[[surface.button]]
+note = 9
+channel = 1
+action = "loop_in"
+deck = "B"
+
+[[surface.button]]
+note = 10
+channel = 1
+action = "loop_out"
+deck = "B"
+
+[[surface.button]]
+note = 16
+channel = 1
+action = "load"
+deck = "B"
+
+[[surface.button]]
+note = 15
+channel = 1
+action = "jog_touch"
+deck = "B"
+
+[[surface.button]]
+note = 5
+channel = 1
+action = "hot_cue"
+slot = 0
+deck = "B"
+
+[[surface.button]]
+note = 6
+channel = 1
+action = "hot_cue"
+slot = 1
+deck = "B"
+
+[[surface.button]]
+note = 7
+channel = 1
+action = "hot_cue"
+slot = 2
+deck = "B"
+
+[[surface.button]]
+note = 8
+channel = 1
+action = "hot_cue"
+slot = 3
+deck = "B"
+
+[[surface.encoder]]
+cc = 1
+channel = 1
+action = "jog"
+scale = 0.088           # ~1024 ticks a turn (measured: 1008 for a hand-turned one) → 90, 1.8 s a turn
+deck = "B"
+
+[[surface.fader]]
+pitch_bend = true
+channel = 1
+bend_range = [-8192, 8188]
+center_detent = false
+action = "tempo"
+deck = "B"
+
+[[surface.led]]
+note = 1
+channel = 1
+on = 127
+off = 8
+shows = "playing"
+blink_on = "paused"
+deck = "B"
+
+[[surface.led]]
+note = 2
+channel = 1
+on = 127
+off = 8
+shows = "cue"
+blink_on = "cue_settable"
+deck = "B"
+
+[[surface.led]]
+note = 3
+channel = 1
+on = 127
+off = 8
+shows = "sync"
+deck = "B"
+
+[[surface.led]]
+note = 4
+channel = 1
+on = 127
+off = 8
+shows = "shift"
+deck = "B"
+
+[[surface.led]]
+note = 9
+channel = 1
+on = 127
+off = 8
+shows = "loop"
+deck = "B"
+
+[[surface.led]]
+note = 10
+channel = 1
+on = 127
+off = 8
+shows = "loop"
+deck = "B"
+
+[[surface.led]]
+note = 5
+channel = 1
+on = 127
+off = 8
+shows = "hot_cue_0"
+deck = "B"
+
+[[surface.led]]
+note = 6
+channel = 1
+on = 127
+off = 8
+shows = "hot_cue_1"
+deck = "B"
+
+[[surface.led]]
+note = 7
+channel = 1
+on = 127
+off = 8
+shows = "hot_cue_2"
+deck = "B"
+
+[[surface.led]]
+note = 8
+channel = 1
+on = 127
+off = 8
+shows = "hot_cue_3"
+deck = "B"
+
+# ── Shared ─────────────────────────────────────────────────────────────────
+[[surface.encoder]]
+cc = 4
+channel = 2
+action = "browse"
+
+[[surface.led]]
+note = 1
+channel = 2
+on = 127
+shows = "on"            # the USB lamp
