@@ -9,6 +9,10 @@
 //! `RUST_LOG=opendeck_app::surface=debug` logs every message with the
 //! surface name — the way to find a controller's note and CC numbers.
 //!
+//! Through opendeck-hub (`[surface.midi] udp = ":7000"`), the same messages
+//! arrive as UDP datagrams from the machine the controller is plugged into,
+//! and LEDs go back to whichever hub last sent one (crates/midihub).
+//!
 //! Android: midir has no backend there (USB MIDI is a Java API), so
 //! `port_names` is empty and no surface ever connects; the mapping and the
 //! decoder are shared.
@@ -35,6 +39,20 @@ pub struct MidiSurface {
     /// Port name we are connected to, to notice it vanishing.
     connected_to: Option<String>,
     announced_missing: bool,
+    /// `[surface.midi] udp`: listen for opendeck-hub instead of a port.
+    udp: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    net: Option<Net>,
+}
+
+/// The UDP side of a hub-fed surface.
+#[cfg(not(target_arch = "wasm32"))]
+struct Net {
+    sock: std::net::UdpSocket,
+    /// Where LEDs go: the hub that last sent us anything.
+    hub: Arc<Mutex<Option<std::net::SocketAddr>>>,
+    /// The hub the LED cache was sent to; a new one gets every LED again.
+    sent_to: Option<std::net::SocketAddr>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -62,15 +80,18 @@ pub fn port_names() -> Vec<String> {
 impl MidiSurface {
     pub fn new(s: Surface, deck: Deck, tx: Sender<Event>, ind: Arc<Indicators>) -> Self {
         let port = s.midi.as_ref().map(|m| m.port.clone()).unwrap_or_default();
+        let udp = s.midi.as_ref().and_then(|m| m.udp.clone());
         let mapper = Mapper::new(&s, deck);
         let leds = s.led.iter().filter(|l| l.deck.is_none_or(|d| d == deck)).cloned().collect::<Vec<_>>();
         let led_state = vec![None; leds.len()];
-        MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false }
+        MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
+            udp, #[cfg(not(target_arch = "wasm32"))] net: None }
     }
 
     /// Connect if the port is there and we are not; drop a connection whose
     /// port has gone.
     pub fn reconcile(&mut self, available: &[String]) {
+        if self.udp.is_some() { self.listen_udp(); return; }
         if let Some(cur) = &self.connected_to {
             if !available.iter().any(|n| n == cur) {
                 log::warn!("surface {}: {cur} unplugged", self.name);
@@ -89,6 +110,52 @@ impl MidiSurface {
         let name = name.clone();
         self.connect(name);
     }
+
+    /// Bind the hub's UDP address once; datagrams are decoded on a thread of
+    /// their own, as midir's callback does for a port.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn listen_udp(&mut self) {
+        use opendeck_midihub::{messages, resolve, unframe};
+        if self.net.is_some() { return; }
+        let spec = self.udp.clone().unwrap_or_default();
+        let sock = match resolve(&spec).and_then(std::net::UdpSocket::bind) {
+            Ok(s) => s,
+            Err(e) => {
+                if !self.announced_missing { log::warn!("surface {}: cannot listen on udp {spec}: {e}", self.name); self.announced_missing = true; }
+                return;
+            }
+        };
+        let Ok(rx) = sock.try_clone() else { return };
+        let hub = Arc::new(Mutex::new(None));
+        let (mapper, tx, sname, hub2) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&hub));
+        let spawned = std::thread::Builder::new().name(format!("surface-udp-{}", self.name)).spawn(move || {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((n, from)) = rx.recv_from(&mut buf) else { continue };
+                let Some(midi) = unframe(&buf[..n]) else { continue };
+                if let Ok(mut h) = hub2.lock() {
+                    if *h != Some(from) { log::info!("surface {sname}: hub at {from}"); *h = Some(from); }
+                }
+                for msg in messages(midi) {
+                    log::debug!("midi rx [{sname}] udp: {:02X?}", msg);
+                    let evs = { let Ok(mut m) = mapper.lock() else { continue }; decode(&mut m, msg) };
+                    for ev in evs { if tx.send(ev).is_err() { return; } }
+                }
+            }
+        });
+        if spawned.is_err() { return; }
+        log::info!("surface {}: listening for opendeck-hub on udp {}", self.name, sock.local_addr().map(|a| a.to_string()).unwrap_or(spec));
+        self.connected_to = Some(format!("udp {}", self.udp.as_deref().unwrap_or("")));
+        self.announced_missing = false;
+        self.net = Some(Net { sock, hub, sent_to: None });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn listen_udp(&mut self) {}
+
+    /// The UDP address a hub-fed surface listens on (tests bind port 0).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn udp_addr(&self) -> Option<std::net::SocketAddr> { self.net.as_ref()?.sock.local_addr().ok() }
 
     #[cfg(target_os = "android")]
     fn connect(&mut self, _name: String) {}
@@ -130,7 +197,30 @@ impl MidiSurface {
 
     /// Send any LED whose state changed.
     pub fn refresh_leds(&mut self) {
-        let Some(out) = self.output.as_mut() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(net) = &self.net {
+            let hub = net.hub.lock().ok().and_then(|h| *h);
+            let Some(hub) = hub else { return };
+            if net.sent_to != Some(hub) {
+                self.led_state.iter_mut().for_each(|s| *s = None);
+                if let Some(n) = &mut self.net { n.sent_to = Some(hub); }
+            }
+            let msgs = self.led_changes();
+            if msgs.is_empty() { return; }
+            let pkt = opendeck_midihub::frame(&msgs.concat());
+            if let Some(Err(e)) = self.net.as_ref().map(|n| n.sock.send_to(&pkt, hub)) { log::debug!("surface {}: LED send: {e}", self.name); }
+            return;
+        }
+        if self.output.is_none() { return; }
+        for msg in self.led_changes() {
+            let Some(out) = self.output.as_mut() else { return };
+            if let Err(e) = out.send(&msg) { log::debug!("surface {}: LED send: {e}", self.name); }
+        }
+    }
+
+    /// The LED messages whose state changed since the last call, marked sent.
+    fn led_changes(&mut self) -> Vec<[u8; 3]> {
+        let mut out = Vec::new();
         let shift = self.mapper.lock().map(|m| m.shift_held()).unwrap_or(false);
         let local = |i| match i { super::config::Indicator::Shift => Some(shift), super::config::Indicator::On => Some(true), _ => None };
         for (l, st) in self.leds.iter().zip(self.led_state.iter_mut()) {
@@ -142,9 +232,10 @@ impl MidiSurface {
                 (_, Some(c)) => [0xB0 | (l.channel & 0x0F), c, v],
                 _ => continue,
             };
-            if let Err(e) = out.send(&msg) { log::debug!("surface {}: LED send: {e}", self.name); }
+            out.push(msg);
             *st = Some(want);
         }
+        out
     }
 }
 
@@ -271,5 +362,95 @@ mod port_tests {
         assert!(m.connected_to.is_some(), "found again without a restart");
         press(&mut pad);
         assert!(heard(&rx), "and it plays again");
+    }
+}
+
+/// One DJ2Go, two decks, through opendeck-hub: the hub sends every message
+/// to both, each deck answers only its own half (and the shared browse
+/// keys), and each deck's LEDs come back to the hub for the controller.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hub_tests {
+    use super::*;
+    use super::super::config::SurfaceFile;
+    use crate::input::ControlEvent as CE;
+    use opendeck_midihub::Hub;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// What a handheld's controllers.toml says: the DJ2Go, through the hub,
+    /// plus a PLAY lamp per deck so the return path has something to carry.
+    const NET: &str = "[[surface]]\nname = \"dj2go-net\"\nlike = \"dj2go\"\n\
+                       [surface.midi]\nudp = \"127.0.0.1:0\"\n\
+                       [[surface.led]]\nnote = 0x3B\nshows = \"playing\"\ndeck = \"A\"\n\
+                       [[surface.led]]\nnote = 0x42\nshows = \"playing\"\ndeck = \"B\"\n";
+
+    fn deck(d: Deck) -> (MidiSurface, mpsc::Receiver<Event>, Arc<Indicators>) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("controllers.toml");
+        std::fs::write(&p, NET).unwrap();
+        let mut f = super::super::load(Some(&p));
+        let s = f.surface.drain(..).find(|s| s.name == "dj2go-net").unwrap();
+        assert!(!s.button.is_empty(), "like = \"dj2go\" brought the preset's controls");
+        let (tx, rx) = mpsc::channel();
+        let ind = Arc::new(Indicators::default());
+        let mut m = MidiSurface::new(s, d, tx, Arc::clone(&ind));
+        m.reconcile(&[]);
+        assert!(m.udp_addr().is_some(), "listening");
+        (m, rx, ind)
+    }
+
+    fn next(rx: &mpsc::Receiver<Event>, wait: Duration) -> Option<CE> {
+        match rx.recv_timeout(wait) { Ok(Event::Deck(d)) => Some(d), _ => None }
+    }
+
+    #[test]
+    fn one_dj2go_drives_two_decks_through_the_hub() {
+        let (mut a, rxa, ind_a) = deck(Deck::A);
+        let (mut b, rxb, _ind_b) = deck(Deck::B);
+        let hub = Hub::new("127.0.0.1:0", vec![a.udp_addr().unwrap(), b.udp_addr().unwrap()]).unwrap();
+        let long = Duration::from_secs(2);
+        let short = Duration::from_millis(200);
+
+        hub.forward(&[0x90, 0x3B, 0x7F]);                              // deck A's PLAY
+        assert!(matches!(next(&rxa, long), Some(CE::PlayPause)), "deck A plays");
+        assert!(next(&rxb, short).is_none(), "deck B ignores deck A's PLAY");
+
+        hub.forward(&[0x90, 0x42, 0x7F]);                              // deck B's PLAY
+        assert!(matches!(next(&rxb, long), Some(CE::PlayPause)), "deck B plays");
+        assert!(next(&rxa, short).is_none());
+
+        hub.forward(&[0xB0, 0x19, 5, 0xB0, 0x0D, 64]);                 // A's jog, then A's pitch, one datagram
+        assert!(matches!(next(&rxa, long), Some(CE::JogDelta { delta: 5, .. })));
+        assert!(matches!(next(&rxa, long), Some(CE::TempoFader { .. })));
+
+        hub.forward(&[0xB0, 0x1A, 1]);                                 // the shared browse knob
+        assert!(matches!(next(&rxa, long), Some(CE::BrowseEncoderDelta { delta: 1 })));
+        assert!(matches!(next(&rxb, long), Some(CE::BrowseEncoderDelta { delta: 1 })));
+
+        // LEDs: deck A is playing; its lamp goes to the hub, deck B's stays off.
+        ind_a.store(super::super::bit::PLAYING);
+        a.refresh_leds();
+        b.refresh_leds();
+        let mut got = Vec::new();
+        for _ in 0..4 { got.extend(hub.recv_return(short)); }
+        assert!(got.contains(&vec![0x90, 0x3B, 0x7F]), "deck A's PLAY lamp on: {got:02X?}");
+        assert!(got.contains(&vec![0x90, 0x42, 0x00]), "deck B's PLAY lamp off: {got:02X?}");
+        assert!(!got.contains(&vec![0x90, 0x42, 0x7F]));
+
+        // Nothing changed: nothing re-sent.  A restarted hub gets every lamp again.
+        a.refresh_leds();
+        assert!(hub.recv_return(short).is_empty());
+        let hub2 = Hub::new("127.0.0.1:0", vec![a.udp_addr().unwrap()]).unwrap();
+        hub2.keepalive();
+        std::thread::sleep(Duration::from_millis(100));
+        a.refresh_leds();
+        assert_eq!(hub2.recv_return(long), vec![vec![0x90, 0x3B, 0x7F]], "the new hub hears the lamp");
+    }
+
+    #[test]
+    fn a_hub_surface_needs_udp_or_a_port_not_both() {
+        assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\n").is_err());
+        assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\nport = \"a\"\nudp = \":7000\"\n").is_err());
+        assert!(SurfaceFile::parse("[[surface]]\nname = \"x\"\n[surface.midi]\nudp = \":7000\"\n").is_ok());
     }
 }

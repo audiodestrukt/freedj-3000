@@ -136,6 +136,7 @@ pub fn load(explicit: Option<&Path>) -> SurfaceFile {
             Err(e) => log::error!("controllers: cannot read {}: {e}", p.display()),
         }
     }
+    file.resolve_like();
     file
 }
 

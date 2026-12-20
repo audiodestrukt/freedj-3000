@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **One controller, several devices: `opendeck-hub`.** Plug a DJ2Go (or any MIDI controller) into one machine and run `opendeck-hub --midi DJ2Go --to deck-a --to deck-b --to mixer`: every message goes to each device over UDP, and the LEDs the decks send come back to the controller. A deck listens with a controllers.toml surface `like = "dj2go"` plus `[surface.midi] udp = ":7000"` and keeps its own half by `--deck A|B`, exactly as with the controller plugged in. `like = "<surface>"` is new too: it takes another surface's (usually a preset's) controls for any list left empty. Tested end to end: one hub, two decks, deck A's PLAY reaches deck A only, the shared browse knob both, and deck A's PLAY lamp comes back to the hub (a restarted hub gets every lamp again). The mixer side (Overdeck reading the crossfader and channel faders the same way) is next.
+
 ## [1.0.3] — 2026-12-18
 
 Two things from a tester's video (macOS, following a CDJ-3000 on WIDE): a synced deck ignores its tempo slider as a CDJ does and reaches the master's BPM past ±16 %, and BROWSE opens at the last folder after a restart again. Also hand-adjusted grids kept in seconds, so they hold at any sample rate.

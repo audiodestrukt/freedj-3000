@@ -1,0 +1,25 @@
+[package]
+name        = "opendeck-midihub"
+description = "One MIDI controller, many decks: forwards a controller's MIDI over UDP and its LEDs back"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+authors.workspace    = true
+repository.workspace = true
+
+[lib]
+name = "opendeck_midihub"
+
+[[bin]]
+name = "opendeck-hub"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The hub program itself: reads the controller through midir.  The decks only
+# need the codec, so they take the crate without it.
+cli = ["dep:midir"]
+
+[dependencies]
+midir = { workspace = true, optional = true }

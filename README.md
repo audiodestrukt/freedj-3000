@@ -477,7 +477,10 @@ the Pi, are mapped to deck actions in `controllers.toml`, with LED feedback
 `docs/reference/dj2go-midi-map.md`): play, cue, sync, loop in/out, pitch
 fader, jog, browse knob and load. `--deck A` (default) or `--deck B` picks
 which side of the controller drives this instance, so two OpenDeck instances
-can share one DJ2Go. To map a different controller, run
+can share one DJ2Go. When the decks are separate devices (handhelds, Pis),
+`opendeck-hub` on the machine the controller is plugged into sends its MIDI
+to each of them over UDP and their LEDs back
+([control-surfaces.md](docs/hardware/control-surfaces.md#one-controller-several-devices-opendeck-hub)). To map a different controller, run
 `opendeck --midi-learn`: pick the controller, then press each control as it
 asks (Enter skips one); it writes the mapping into `controllers.toml`. By
 hand: run with `RUST_LOG=opendeck_app::surface=debug`; every message is logged.

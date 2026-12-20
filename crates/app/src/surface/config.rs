@@ -31,6 +31,11 @@ pub struct Surface {
     /// Shown in the log; a user surface with the same name replaces the
     /// built-in preset of that name.
     pub name: String,
+    /// Take the controls (buttons, encoders, faders, LEDs) of another
+    /// surface, usually a preset, for any list this one leaves empty: a
+    /// DJ2Go reached through opendeck-hub is `like = "dj2go"` plus
+    /// `[surface.midi] udp = ":7000"`.
+    pub like: Option<String>,
     pub midi: Option<MidiTransport>,
     pub i2c:  Option<I2cTransport>,
     #[serde(default)] pub button:  Vec<Button>,
@@ -43,7 +48,11 @@ pub struct Surface {
 #[serde(deny_unknown_fields)]
 pub struct MidiTransport {
     /// Substring of the MIDI port name (as `aconnect -l` / the log shows it).
+    #[serde(default)]
     pub port: String,
+    /// Instead of a port: listen for opendeck-hub's MIDI on this UDP address
+    /// (`":7000"`, `"0.0.0.0:7000"`), and send LEDs back to the hub.
+    pub udp: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +462,24 @@ impl SurfaceFile {
         Ok(file)
     }
 
+    /// Fill each `like = "name"` surface's empty control lists from the
+    /// surface it names.  Run after every file is merged, so a user surface
+    /// can be like a preset.
+    pub fn resolve_like(&mut self) {
+        let all = self.surface.clone();
+        for s in &mut self.surface {
+            let Some(base) = s.like.as_deref() else { continue };
+            let Some(b) = all.iter().find(|x| x.name == base && x.name != s.name) else {
+                log::error!("surface {}: like = {base:?}, but there is no surface of that name", s.name);
+                continue;
+            };
+            if s.button.is_empty()  { s.button  = b.button.clone(); }
+            if s.encoder.is_empty() { s.encoder = b.encoder.clone(); }
+            if s.fader.is_empty()   { s.fader   = b.fader.clone(); }
+            if s.led.is_empty()     { s.led     = b.led.clone(); }
+        }
+    }
+
     /// Merge `other` over `self`: a surface with a name already present
     /// replaces it; new names are appended.
     pub fn merge(&mut self, other: SurfaceFile) {
@@ -470,6 +497,14 @@ impl SurfaceFile {
             let is_midi = s.midi.is_some();
             let is_i2c = s.i2c.is_some();
             if is_midi == is_i2c { return err(s, "needs exactly one of [surface.midi] or [surface.i2c]".into()); }
+            if let Some(m) = &s.midi {
+                match (m.port.is_empty(), &m.udp) {
+                    (true, None) => return err(s, "[surface.midi] needs a port (or udp for opendeck-hub)".into()),
+                    (false, Some(_)) => return err(s, "[surface.midi] sets both port and udp — pick one".into()),
+                    (_, Some(u)) if u.trim().is_empty() => return err(s, "[surface.midi] udp is empty".into()),
+                    _ => {}
+                }
+            }
             if let Some(i) = &s.i2c {
                 if i.poll_hz == 0 || i.poll_hz > 5000 { return err(s, format!("poll_hz {} must be 1–5000", i.poll_hz)); }
                 if i.address > 0x7F { return err(s, format!("address 0x{:02X} is not a 7-bit I2C address", i.address)); }
