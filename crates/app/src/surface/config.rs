@@ -56,6 +56,12 @@ pub struct MidiTransport {
     /// Instead of a port: a HID controller OpenDeck translates to MIDI
     /// itself.  `"s2"`: the Traktor Kontrol S2 MK2 (Linux).
     pub hid: Option<String>,
+    /// Also send every message this surface gets to these UDP addresses,
+    /// as opendeck-hub does (`"ODMI"` + raw MIDI): the controller stays
+    /// plugged into this deck while a mixer elsewhere (Overdeck's
+    /// `[[midi]] udp`) takes the controls this deck doesn't use.
+    #[serde(default)]
+    pub forward: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,11 +479,19 @@ impl SurfaceFile {
     /// Fill each `like = "name"` surface's empty control lists from the
     /// surface it names.  Run after every file is merged, so a user surface
     /// can be like a preset.
-    pub fn resolve_like(&mut self) {
+    pub fn resolve_like(&mut self) { self.resolve_like_with(&SurfaceFile::default()); }
+
+    /// As [`Self::resolve_like`], where `presets` are the built-in surfaces
+    /// as they were before the user's file replaced any: so a surface can be
+    /// like the preset it replaces (`name = "s2"`, `like = "s2"`), to change
+    /// its transport and keep its controls.
+    pub fn resolve_like_with(&mut self, presets: &SurfaceFile) {
         let all = self.surface.clone();
         for s in &mut self.surface {
             let Some(base) = s.like.as_deref() else { continue };
-            let Some(b) = all.iter().find(|x| x.name == base && x.name != s.name) else {
+            let found = all.iter().find(|x| x.name == base && x.name != s.name)
+                .or_else(|| presets.surface.iter().find(|x| x.name == base));
+            let Some(b) = found else {
                 log::error!("surface {}: like = {base:?}, but there is no surface of that name", s.name);
                 continue;
             };

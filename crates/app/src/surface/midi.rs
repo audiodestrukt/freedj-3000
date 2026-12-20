@@ -47,6 +47,70 @@ pub struct MidiSurface {
     hid: Option<String>,
     #[cfg(target_os = "linux")]
     hid_dev: Option<HidDev>,
+    /// `[surface.midi] forward`: every message also goes here.
+    fwd: Arc<Forward>,
+}
+
+/// Where a surface's messages are copied (`forward = [...]`), as
+/// opendeck-hub datagrams.  Empty: nothing is sent.
+/// Like opendeck-hub, it sends a keepalive every second and takes back the
+/// lamps the decks it feeds send (`[surface.midi] udp` on another deck), so
+/// they light on this controller.
+#[derive(Default)]
+pub struct Forward {
+    #[cfg(not(target_arch = "wasm32"))]
+    sock: Option<(std::net::UdpSocket, Vec<std::net::SocketAddr>)>,
+    /// Lamp messages from the decks fed, waiting for the next LED refresh.
+    lamps: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Forward {
+    fn new(name: &str, to: &[String]) -> Forward {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if to.is_empty() { return Forward::default(); }
+            let addrs: Vec<_> = to.iter().filter_map(|a| opendeck_midihub::resolve(a)
+                .map_err(|e| log::warn!("surface {name}: forward {a}: {e}")).ok()).collect();
+            let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| log::warn!("surface {name}: forward: {e}")).ok();
+            let lamps: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+            if let Some(s) = &sock {
+                log::info!("surface {name}: forwarding to {}", addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                if let (Ok(rx), Ok(ka)) = (s.try_clone(), s.try_clone()) {
+                    let (lamps2, to) = (Arc::clone(&lamps), addrs.clone());
+                    let _ = std::thread::Builder::new().name("surface-fwd-lamps".into()).spawn(move || {
+                        let mut buf = [0u8; 1500];
+                        while let Ok((n, from)) = rx.recv_from(&mut buf) {
+                            if !to.iter().any(|t| t.port() == from.port()) { continue; }
+                            let Some(midi) = opendeck_midihub::unframe(&buf[..n]) else { continue };
+                            if let Ok(mut l) = lamps2.lock() { l.extend(opendeck_midihub::messages(midi).into_iter().map(<[u8]>::to_vec)); }
+                        }
+                    });
+                    let to = addrs.clone();
+                    let _ = std::thread::Builder::new().name("surface-fwd-keepalive".into()).spawn(move || loop {
+                        for a in &to { let _ = ka.send_to(opendeck_midihub::MAGIC, a); }
+                        std::thread::sleep(opendeck_midihub::KEEPALIVE);
+                    });
+                }
+            }
+            Forward { sock: sock.map(|s| (s, addrs)), lamps }
+        }
+        #[cfg(target_arch = "wasm32")]
+        { let _ = (name, to); Forward::default() }
+    }
+
+    /// The lamp messages the fed decks sent since the last call.
+    fn take_lamps(&self) -> Vec<Vec<u8>> { self.lamps.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default() }
+
+    /// Copy one message on.
+    pub fn send(&self, msg: &[u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((s, to)) = &self.sock {
+            let pkt = opendeck_midihub::frame(msg);
+            for a in to { let _ = s.send_to(&pkt, a); }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = msg;
+    }
 }
 
 /// An open S2 MK2: its lamps' writer, and whether its reader still runs.
@@ -94,12 +158,13 @@ impl MidiSurface {
         let port = s.midi.as_ref().map(|m| m.port.clone()).unwrap_or_default();
         let udp = s.midi.as_ref().and_then(|m| m.udp.clone());
         let hid = s.midi.as_ref().and_then(|m| m.hid.clone());
+        let fwd = Arc::new(Forward::new(&s.name, s.midi.as_ref().map(|m| m.forward.as_slice()).unwrap_or(&[])));
         let mapper = Mapper::new(&s, deck);
         let leds = s.led.iter().filter(|l| l.deck.is_none_or(|d| d == deck)).cloned().collect::<Vec<_>>();
         let led_state = vec![None; leds.len()];
         MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
             udp, #[cfg(not(target_arch = "wasm32"))] net: None,
-            hid, #[cfg(target_os = "linux")] hid_dev: None }
+            hid, #[cfg(target_os = "linux")] hid_dev: None, fwd }
     }
 
     /// Connect if the port is there and we are not; drop a connection whose
@@ -142,7 +207,7 @@ impl MidiSurface {
         };
         let Ok(rx) = sock.try_clone() else { return };
         let hub = Arc::new(Mutex::new(None));
-        let (mapper, tx, sname, hub2) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&hub));
+        let (mapper, tx, sname, hub2, fwd) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&hub), Arc::clone(&self.fwd));
         let spawned = std::thread::Builder::new().name(format!("surface-udp-{}", self.name)).spawn(move || {
             let mut buf = [0u8; 1500];
             loop {
@@ -153,6 +218,7 @@ impl MidiSurface {
                 }
                 for msg in messages(midi) {
                     log::debug!("midi rx [{sname}] udp: {:02X?}", msg);
+                    fwd.send(msg);
                     let evs = { let Ok(mut m) = mapper.lock() else { continue }; decode(&mut m, msg) };
                     for ev in evs { if tx.send(ev).is_err() { return; } }
                 }
@@ -196,13 +262,14 @@ impl MidiSurface {
             }
         };
         let alive = Arc::new(AtomicBool::new(true));
-        let (mapper, tx, sname, alive2) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&alive));
+        let (mapper, tx, sname, alive2, fwd) = (Arc::clone(&self.mapper), self.tx.clone(), self.name.clone(), Arc::clone(&alive), Arc::clone(&self.fwd));
         let spawned = std::thread::Builder::new().name(format!("surface-hid-{}", self.name)).spawn(move || {
             let mut dec = Decoder::new();
             let mut buf = [0u8; 256];
             while let Ok(n) = rd.next(&mut buf) {
                 for msg in dec.report(&buf[..n]) {
                     log::debug!("midi rx [{sname}] s2: {:02X?}", msg);
+                    fwd.send(&msg);
                     let evs = { let Ok(mut m) = mapper.lock() else { continue }; decode(&mut m, &msg) };
                     for ev in evs { if tx.send(ev).is_err() { alive2.store(false, Ordering::Relaxed); return; } }
                 }
@@ -237,8 +304,10 @@ impl MidiSurface {
         let mapper = Arc::clone(&self.mapper);
         let tx = self.tx.clone();
         let sname = self.name.clone();
+        let fwd = Arc::clone(&self.fwd);
         match mi.connect(&port, "opendeck-in", move |_ts, msg, _| {
             log::debug!("midi rx [{sname}]: {:02X?}", msg);
+            fwd.send(msg);
             let evs = {
                 let Ok(mut m) = mapper.lock() else { return };
                 decode(&mut m, msg)
@@ -269,8 +338,10 @@ impl MidiSurface {
         #[cfg(target_os = "linux")]
         if self.hid_dev.is_some() {
             let msgs = self.led_changes();
+            let relayed = self.fwd.take_lamps();
             let Some(d) = &mut self.hid_dev else { return };
             for m in msgs { d.lamps.midi(&m); }
+            for m in relayed { d.lamps.midi(&m); }
             for r in d.lamps.reports() {
                 if let Err(e) = d.writer.send(&r) { log::debug!("surface {}: lamps: {e}", self.name); }
             }
@@ -291,7 +362,8 @@ impl MidiSurface {
             return;
         }
         if self.output.is_none() { return; }
-        for msg in self.led_changes() {
+        let relayed = self.fwd.take_lamps();
+        for msg in self.led_changes().iter().map(|m| m.to_vec()).chain(relayed) {
             let Some(out) = self.output.as_mut() else { return };
             if let Err(e) = out.send(&msg) { log::debug!("surface {}: LED send: {e}", self.name); }
         }
@@ -538,6 +610,46 @@ mod hub_tests {
         std::thread::sleep(Duration::from_millis(100));
         a.refresh_leds();
         assert_eq!(hub2.recv_return(long), vec![vec![0x90, 0x3B, 0x7F]], "the new hub hears the lamp");
+    }
+
+    /// The S2 stays plugged into this deck and its mixer half goes on to
+    /// Overdeck: a surface with `forward` copies every message it gets,
+    /// the deck's own and the mixer's, while the deck still acts on its own.
+    /// And `name = "s2"`, `like = "s2"` keeps the preset's controls.
+    #[test]
+    fn a_surface_forwards_what_it_gets_and_still_plays_its_deck() {
+        let mixer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        mixer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let toml = format!("[[surface]]\nname = \"s2\"\nlike = \"s2\"\n[surface.midi]\nudp = \"127.0.0.1:0\"\nforward = [\"{}\"]\n",
+            mixer.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("controllers.toml");
+        std::fs::write(&p, toml).unwrap();
+        let mut f = super::super::load(Some(&p));
+        assert_eq!(f.surface.iter().filter(|s| s.name == "s2").count(), 1, "the preset replaced, not opened twice");
+        let s = f.surface.drain(..).find(|s| s.name == "s2").unwrap();
+        assert!(s.midi.as_ref().unwrap().hid.is_none() && !s.button.is_empty(), "the preset's controls on the new transport");
+        let (tx, rx) = mpsc::channel();
+        let mut m = MidiSurface::new(s, Deck::A, tx, Arc::new(Indicators::default()));
+        m.reconcile(&[]);
+        let hub = Hub::new("127.0.0.1:0", vec![m.udp_addr().unwrap()]).unwrap();
+        hub.forward(&[0x90, 1, 0x7F]);                   // the s2 preset's PLAY A
+        hub.forward(&[0xB2, 1, 0]);                      // the crossfader: not a deck control
+        assert!(matches!(next(&rx, Duration::from_secs(2)), Some(CE::PlayPause)), "the deck still plays");
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        let mut from = None;
+        while got.len() < 2 {
+            let (n, f) = mixer.recv_from(&mut buf).unwrap();
+            from = Some(f);
+            if n > 4 { got.push(buf[..n].to_vec()); }   // (keepalives between)
+        }
+        assert_eq!(got, vec![opendeck_midihub::frame(&[0x90, 1, 0x7F]), opendeck_midihub::frame(&[0xB2, 1, 0])], "both went on to the mixer");
+        // A deck fed this way sends its lamps back: they come out here.
+        mixer.send_to(&opendeck_midihub::frame(&[0x91, 1, 0x7F]), from.unwrap()).unwrap();
+        let mut lamps = Vec::new();
+        for _ in 0..200 { lamps = m.fwd.take_lamps(); if !lamps.is_empty() { break; } std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(lamps, vec![vec![0x91, 1, 0x7F]], "deck B's PLAY lamp, relayed to this controller");
     }
 
     #[test]

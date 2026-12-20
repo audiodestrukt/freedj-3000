@@ -6526,6 +6526,21 @@ pub struct Config {
 }
 
 /// What a deck inside a plugin host shares with the plugin.
+/// `OPENDECK_SURFACES`: anything but `off` / `0` / `false` opens them.
+fn surfaces_enabled(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+}
+
+#[cfg(test)]
+mod surfaces_env_tests {
+    #[test]
+    fn opendeck_surfaces_off_opens_none() {
+        assert!(super::surfaces_enabled(None));
+        assert!(super::surfaces_enabled(Some("1")));
+        for v in ["off", "OFF", "0", "false", " no "] { assert!(!super::surfaces_enabled(Some(v)), "{v}"); }
+    }
+}
+
 pub struct PluginHost {
     /// The host's sample rate: the deck runs at it.
     pub sample_rate: u32,
@@ -6976,7 +6991,14 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     let indicators = Arc::new(surface::Indicators::default());
     let deck = if deck_channel == 0 { surface::config::Deck::A } else { surface::config::Deck::B };
     log::info!("controller: deck {deck:?}");
-    surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    // OPENDECK_SURFACES=off: open no controller at all.  For a host that
+    // owns the hardware itself (Overdeck): its decks must not grab the
+    // controller it reads, or one press would play two decks.
+    if surfaces_enabled(std::env::var("OPENDECK_SURFACES").ok().as_deref()) {
+        surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    } else {
+        log::info!("controllers: none (OPENDECK_SURFACES=off: the host owns them)");
+    }
 
     // ── 6. Run the UI event loop ──────────────────────────────────────────────
     let has_track = track.is_some();

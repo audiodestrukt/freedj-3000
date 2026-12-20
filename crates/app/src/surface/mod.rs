@@ -118,9 +118,10 @@ pub fn blink_phase() -> bool {
 /// reported and skipped — the presets still work.
 pub fn load(explicit: Option<&Path>) -> SurfaceFile {
     let mut file = SurfaceFile::default();
+    let mut presets = SurfaceFile::default();
     for (name, text) in PRESETS {
         match SurfaceFile::parse(text) {
-            Ok(f) => file.merge(f),
+            Ok(f) => { presets.merge(f.clone()); file.merge(f) }
             Err(e) => log::error!("surface preset {name}: {e}"),   // a build bug, caught by tests
         }
     }
@@ -137,7 +138,7 @@ pub fn load(explicit: Option<&Path>) -> SurfaceFile {
             Err(e) => log::error!("controllers: cannot read {}: {e}", p.display()),
         }
     }
-    file.resolve_like();
+    file.resolve_like_with(&presets);
     file
 }
 
