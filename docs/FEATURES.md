@@ -96,7 +96,7 @@ Formats, bit depths, sample rates, tags and key-lock accuracy in detail:
 | MENU → ABOUT (the last row, the version as its value): a screen with the version, the support address and every address the deck has on the network; BACK returns to the list | ✅ | All |
 | Keyboard control | ✅ | D |
 | USB MIDI controllers mapped in `controllers.toml` with LED feedback (DJ2Go preset); `opendeck --midi-learn` maps a controller by pressing its controls (buttons, encoders, 14-bit and Pitch Bend faders) | ✅ | D, Pi (not yet iOS / Android) |
-| One controller for several devices: `opendeck-hub` forwards a MIDI controller over UDP to each deck (`[surface.midi] udp`, `like = "dj2go"`) and the decks' LEDs back | ✅ | D, Pi, handhelds (hub on the machine the controller is plugged into) |
+| One controller for several devices: `opendeck-hub` forwards a MIDI controller over UDP to each deck (`[surface.midi] udp`, `like = "dj2go"`) and the decks' LEDs back; the mixer box is Overdeck (`[[midi]] udp`); `dj2go-emu` stands in for the controller | ✅ | D, Pi, handhelds (hub on the machine the controller is plugged into) |
 | PCF8574 I2C button boards | 🧪 built and unit-tested, no board yet | Pi |
 | A CDJ-3000 as OpenDeck's control surface and screen (HID over LINK, Control Mode) | 🧪 emulator only | D |
 | The CDJ-3000's own panel over its sub-CPU SPI device (`OPENDECK_SUBUCOM`): keys, jog, fader, rotary, LCD touch, LEDs | 🧪 unit-tested, not yet run in the emulator | Linux |

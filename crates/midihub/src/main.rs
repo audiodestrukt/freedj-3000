@@ -11,7 +11,7 @@
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use opendeck_midihub::{resolve, Hub, KEEPALIVE};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const USAGE: &str = "\
 opendeck-hub: send one MIDI controller to several decks over UDP
@@ -69,12 +69,12 @@ fn main() {
     }
 
     let mut input: Option<(String, MidiInputConnection<()>)> = None;
-    let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut tick: u64 = 0;
     let mut announced = false;
     loop {
         hub.keepalive();
-        if last_scan.elapsed() >= Duration::from_secs(2) {
-            last_scan = Instant::now();
+        // Look for the controller every other keepalive (two seconds).
+        if tick.is_multiple_of(2) {
             let names = ports();
             if let Some((cur, _)) = &input {
                 if !names.iter().any(|n| n == cur) {
@@ -87,7 +87,7 @@ fn main() {
                 match names.iter().find(|n| n.contains(&midi)) {
                     Some(name) => {
                         if let Some(c) = connect(name, &hub, verbose) {
-                            *out.lock().unwrap() = open_out(name);
+                            *out.lock().unwrap() = open_out(name, &midi);
                             eprintln!("opendeck-hub: connected to {name}");
                             input = Some((name.clone(), c));
                             announced = false;
@@ -102,7 +102,8 @@ fn main() {
                 }
             }
         }
-        std::thread::sleep(KEEPALIVE.min(Duration::from_secs(2)));
+        tick += 1;
+        std::thread::sleep(KEEPALIVE);
     }
 }
 
@@ -116,9 +117,14 @@ fn connect(name: &str, hub: &Arc<Hub>, verbose: bool) -> Option<MidiInputConnect
     }, ()).map_err(|e| eprintln!("opendeck-hub: cannot open {name}: {e}")).ok()
 }
 
-fn open_out(name: &str) -> Option<MidiOutputConnection> {
+/// The controller's LED side: the output port of the same name, else (a
+/// software controller whose two ports are separate clients) the first one
+/// matching `--midi`.
+fn open_out(name: &str, pattern: &str) -> Option<MidiOutputConnection> {
     let mo = MidiOutput::new("opendeck-hub").ok()?;
-    let p = mo.ports().into_iter().find(|p| mo.port_name(p).ok().as_deref() == Some(name))?;
+    let ports = mo.ports();
+    let p = ports.iter().find(|p| mo.port_name(p).ok().as_deref() == Some(name))
+        .or_else(|| ports.iter().find(|p| mo.port_name(p).is_ok_and(|n| n.contains(pattern) && !n.contains("opendeck-hub"))))?;
     mo.connect(&p, "opendeck-hub-out").ok()
 }
 

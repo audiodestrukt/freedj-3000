@@ -15,6 +15,12 @@ name = "opendeck-hub"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# A DJ2Go in software (virtual MIDI ports: Linux and macOS).
+[[bin]]
+name = "dj2go-emu"
+path = "src/bin/dj2go-emu.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 # The hub program itself: reads the controller through midir.  The decks only

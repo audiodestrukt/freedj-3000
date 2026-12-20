@@ -37,6 +37,14 @@ earlier hand-guessed mapping had them swapped. The two small buttons at
 | Master volume | CC 0x17 | 0xB0 | — |
 | Headphone volume | CC 0x0B | 0xB0 | — |
 
+## Lamps
+
+PLAY, CUE, SYNC and the two PFL keys have LEDs, lit by Note On on the
+button's own note: value 1 on, 0 off (Mixxx's `Numark-DJ2Go-scripts.js`).
+OpenDeck's preset drives PLAY (lit while playing, blinking while paused),
+CUE (lit on the cue point, blinking where CUE would set a new one) and SYNC;
+PFL belongs to the mixer.
+
 ## Selecting a deck
 
 `--deck A` (default) or `--deck B` picks the note table. Two freedj instances

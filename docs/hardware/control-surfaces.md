@@ -324,8 +324,19 @@ the hub too.
   that machine is the hub's home.
 - A deck on the hub's own machine needs no UDP surface: the controller is
   right there, and it would otherwise hear every message twice.
-- The mixer (crossfader, channel faders, cue) listens the same way once
-  Overdeck reads MIDI; not built yet.
+- The mixer box is Overdeck: a `[[midi]]` block with `udp = ":7000"` takes
+  the DJ2Go's channel volumes, crossfader, master, phones and PFL keys
+  (freedj-overdeck `demos/dj2go-hub-mixer.toml` has the whole rig, with
+  the decks' audio sent to it over AES67).
+
+No controller to hand? `dj2go-emu` is one in software: a virtual MIDI port
+that sends what a DJ2Go sends (`play A`, `cue-down B`, `jog A 3`,
+`pitch B 64`, `xfader 0`, `browse -1`, `raw 90 3B 7F`, one per line or
+`-c "play A; wait 500; play B"`) and prints the lamps it gets back
+(`led PLAY-A on`). Named "DJ2Go Emulator", OpenDeck's own preset finds it
+like the real one; `--name` something else and only the hub will.
+`tools/dj2go-hub-test.sh` runs the whole loop on one machine (emulator →
+hub → two real decks → lamps back) and prints PASS or FAIL.
 
 ---
 

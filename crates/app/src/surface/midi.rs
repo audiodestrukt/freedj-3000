@@ -300,6 +300,20 @@ mod tests {
         assert!(ev(&mut m, &[0x90, 0x3B, 0x7F]).is_none());                           // deck A's play
     }
 
+    /// PLAY, CUE and SYNC light on their own notes, value 1, as Mixxx's
+    /// DJ2Go script drives them; each deck lights only its own.
+    #[test]
+    fn the_dj2go_lamps() {
+        let text = super::super::PRESETS.iter().find(|(n, _)| *n == "dj2go").unwrap().1;
+        let s = &SurfaceFile::parse(text).unwrap().surface[0];
+        use super::super::config::Indicator as I;
+        let lamp = |note: u8| s.led.iter().find(|l| l.note == Some(note)).unwrap();
+        for (n, d) in [(0x3B, Deck::A), (0x42, Deck::B)] { let l = lamp(n); assert_eq!((l.shows, l.blink_on, l.deck, l.on), (I::Playing, Some(I::Paused), Some(d), 1)); }
+        for (n, d) in [(0x33, Deck::A), (0x3C, Deck::B)] { let l = lamp(n); assert_eq!((l.shows, l.blink_on, l.deck), (I::Cue, Some(I::CueSettable), Some(d))); }
+        for (n, d) in [(0x40, Deck::A), (0x47, Deck::B)] { let l = lamp(n); assert_eq!((l.shows, l.deck), (I::Sync, Some(d))); }
+        assert_eq!(s.led.len(), 6);
+    }
+
     #[test]
     fn browse_controls_are_shared() {
         for d in [Deck::A, Deck::B] {
