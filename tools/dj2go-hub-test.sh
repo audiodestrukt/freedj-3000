@@ -23,7 +23,9 @@ PAD="HubTestPad$$"            # no "DJ2Go" in it, so the decks' own USB preset i
 PA=$((17100 + $$ % 400)); PB=$((PA + 1))
 pids=()
 cleanup() {
-    for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
+    # Each piece runs in its own process group (setsid): killing the group
+    # takes xvfb-run's children too (killing xvfb-run alone left the decks running).
+    for p in "${pids[@]}"; do kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; done
     wait 2>/dev/null
     [ -n "${SINK:-}" ] && pactl unload-module "$SINK" 2>/dev/null
     [ -z "${KEEP:-}" ] && rm -rf "$W" || echo "logs: $W"
@@ -45,7 +47,7 @@ EOF
     env -u WAYLAND_DISPLAY WINIT_UNIX_BACKEND=x11 WINIT_X11_SCALE_FACTOR=1 \
         OPENDECK_LINK_IFACE=lo PIPEWIRE_NODE=opendeck_hubtest RUST_LOG=opendeck_app::surface=info \
         HOME="$W/home$d" XDG_DATA_HOME="$W/home$d/.local/share" \
-        xvfb-run -a -s "-screen 0 1280x800x24" \
+        setsid xvfb-run -a -s "-screen 0 1280x800x24" \
         "$BIN/opendeck" --deck $d --player $([ $d = A ] && echo 3 || echo 4) --link-receive-only \
             --controllers "$W/$d.toml" "$W/tone.wav" > "$W/deck$d.log" 2>&1 &
     pids+=($!)
@@ -53,12 +55,12 @@ done
 
 # The pad first (the hub finds it by name), then the hub.
 mkfifo "$W/pad.in"
-"$BIN/dj2go-emu" --name "$PAD" < "$W/pad.in" > "$W/pad.log" 2>&1 &
+setsid "$BIN/dj2go-emu" --name "$PAD" < "$W/pad.in" > "$W/pad.log" 2>&1 &
 pids+=($!)
 exec 3> "$W/pad.in"
 echo "# boot" >&3
 sleep 1
-"$BIN/opendeck-hub" --midi "$PAD" --to 127.0.0.1:$PA --to 127.0.0.1:$PB > "$W/hub.log" 2>&1 &
+setsid "$BIN/opendeck-hub" --midi "$PAD" --to 127.0.0.1:$PA --to 127.0.0.1:$PB > "$W/hub.log" 2>&1 &
 pids+=($!)
 
 # Wait for both decks to listen and the hub to hold the pad.
@@ -94,7 +96,9 @@ check "PLAY A: deck A's CUE lamp on"              "$(last playA playB CUE-A)" on
 check "PLAY A: deck B keeps playing"              "$(blinks playA playB PLAY-B)" steady
 check "PLAY B: deck B pauses (PLAY blinks)"       "$(blinks playB stopA PLAY-B)" blink
 check "PLAY B: deck A still paused"               "$(blinks playB stopA PLAY-A)" blink
-check "PLAY A again: deck A plays (lamp on)"      "$(last stopA zzz PLAY-A)" on
+# (if the blink was in its "on" half at the press, no message is needed:
+#  so the lamp's last state over the whole run, then steady after the press)
+check "PLAY A again: deck A plays (lamp on)"      "$(last boot zzz PLAY-A)" on
 check "PLAY A again: deck A's lamp steady"        "$(blinks stopA zzz PLAY-A)" steady
 check "PLAY A again: deck B still paused"         "$(blinks stopA zzz PLAY-B)" blink
 if grep -q "midi rx \[dj2go\]" "$W/deckA.log" "$W/deckB.log"; then echo "FAIL  a deck heard the pad directly"; fail=1; fi
