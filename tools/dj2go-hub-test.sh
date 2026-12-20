@@ -78,16 +78,18 @@ mark playB;        say "play B" 3
 mark stopA;        say "play A" 3   # (deck A starts again)
 echo quit >&3; sleep 0.5
 
-# The last lamp state of each LED between two marks.
-last() { awk -v from="== $1" -v to="== $2" -v led="$3" '
-    $0==from {on=1; next} $0==to {on=0} on && $1=="led" && $2==led {s=$3} END {print s}' "$W/pad.log"; }
+# A LED's state when step $2 begins (its last message before that marker).
+# (from the start of the log: a lamp sent before the first marker still counts)
+last() { awk -v to="== $2" -v led="$3" '
+    $0==to {exit} $1=="led" && $2==led {s=$3} END {print s}' "$W/pad.log"; }
 # Did a LED change at all between two marks? (blinking = it did)
 changes() { awk -v from="== $1" -v to="== $2" -v led="$3" '
     $0==from {on=1; next} $0==to {on=0} on && $1=="led" && $2==led {n++} END {print n+0}' "$W/pad.log"; }
 
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1 (got '$2', want '$3')"; fail=1; fi; }
-blinks() { [ "$(changes "$@")" -ge 2 ] && echo blink || echo steady; }
+# Blinking: 4+ changes in a step (2 Hz for 3 s is ~12; a press can add one or two).
+blinks() { [ "$(changes "$@")" -ge 4 ] && echo blink || echo steady; }
 # A track named on the command line starts playing at launch: both decks play.
 check "at launch deck A plays (PLAY lamp on)"     "$(last boot playA PLAY-A)" on
 check "at launch deck B plays (PLAY lamp on)"     "$(last boot playA PLAY-B)" on

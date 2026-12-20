@@ -105,11 +105,29 @@ impl Indicators {
     }
 }
 
-/// 2 Hz square wave shared by every blinking LED, so they blink together.
-pub fn blink_phase() -> bool {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let t = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
-    (t / 250).is_multiple_of(2)
+/// 2 Hz square wave shared by every blinking LED, so they blink together:
+/// timed by the wall clock, not the process's start, so two decks (two
+/// processes on one controller, through `forward` or opendeck-hub) blink
+/// in step instead of each on its own beat.
+pub fn blink_phase() -> bool { blink_phase_at(opendeck_types::time::SystemTime::now()) }
+
+fn blink_phase_at(t: opendeck_types::time::SystemTime) -> bool {
+    let ms = t.duration_since(opendeck_types::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    (ms / 250).is_multiple_of(2)
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use opendeck_types::time::{UNIX_EPOCH, SystemTime};
+    use std::time::Duration;
+    /// The same instant gives the same phase in any process: on for the
+    /// first 250 ms of each half second, off for the second.
+    #[test]
+    fn two_processes_blink_in_step() {
+        let at = |ms: u64| super::blink_phase_at(UNIX_EPOCH + Duration::from_millis(ms));
+        assert!(at(1_000_000) && at(1_000_249) && !at(1_000_250) && !at(1_000_499) && at(1_000_500));
+        let _ = SystemTime::now();
+    }
 }
 
 /// Load the presets, then the user's file over them.  `explicit` is

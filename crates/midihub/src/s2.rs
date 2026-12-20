@@ -71,8 +71,9 @@ const ENCODERS: &[(usize, bool, u8, u8)] = &[
 /// A 12-bit value in report 0x02: (offset, channel, CC); CC 0xFF = pitch bend.
 const FADERS: &[(usize, u8, u8)] = &[
     (0x07, 0, 0xFF), (0x09, 1, 0xFF),
-    (0x13, 0, 7), (0x2B, 0, 8), (0x29, 0, 9), (0x27, 0, 10),
-    (0x15, 1, 7), (0x31, 1, 8), (0x2F, 1, 9), (0x2D, 1, 10),
+    // EQ: high at the lower offset (on the unit, 0x27 is HI and 0x2B LOW).
+    (0x13, 0, 7), (0x27, 0, 8), (0x29, 0, 9), (0x2B, 0, 10),
+    (0x15, 1, 7), (0x2D, 1, 8), (0x2F, 1, 9), (0x31, 1, 10),
     (0x17, 0, 11), (0x19, 0, 12), (0x1B, 0, 13), (0x1D, 0, 14),
     (0x1F, 1, 11), (0x21, 1, 12), (0x23, 1, 13), (0x25, 1, 14),
     (0x05, 2, 1), (0x0B, 2, 2), (0x0D, 2, 3),
@@ -115,7 +116,15 @@ fn u16le(r: &[u8], at: usize) -> Option<u16> { Some(u16::from_le_bytes([*r.get(a
 pub struct Decoder {
     short: Option<Vec<u8>>,
     long: Option<Vec<u8>>,
+    /// Each fader's top of travel as seen so far (see [`top_of`]).
+    tops: Vec<u16>,
 }
+
+/// Where a fader's travel ends.  The channel faders stop short of 4095: on
+/// the unit about 3200 (7-bit 99 at the top), so scaled to 4095 they never
+/// reached the mixer's own fader at the top and soft takeover never caught
+/// them.  A unit that goes further widens it as it is seen.
+fn top_of(cc: u8) -> u16 { if cc == 7 { 3199 } else { 4095 } }
 
 impl Decoder {
     pub fn new() -> Decoder { Decoder::default() }
@@ -148,6 +157,7 @@ impl Decoder {
             }
             Some(&LONG) if r.len() >= 0x33 => {
                 let first = self.long.is_none();
+                if self.tops.is_empty() { self.tops = FADERS.iter().map(|f| top_of(f.2)).collect(); }
                 let prev = self.long.get_or_insert_with(|| r.to_vec());
                 {
                     for &(byte, high, ch, cc) in ENCODERS {
@@ -155,7 +165,7 @@ impl Decoder {
                         let d = ((i32::from(nib(r[byte])) - i32::from(nib(prev[byte])) + 8).rem_euclid(16)) - 8;
                         if d != 0 { out.push(vec![0xB0 | ch, cc, rel7(d)]); }
                     }
-                    for &(at, ch, cc) in FADERS {
+                    for (k, &(at, ch, cc)) in FADERS.iter().enumerate() {
                         let (Some(was), Some(is)) = (u16le(prev, at), u16le(r, at)) else { continue };
                         let is = is.min(4095);
                         if cc == 0xFF {
@@ -163,7 +173,10 @@ impl Decoder {
                             let bend = u16::from(is) << 2;   // 0..16380, sent as 14 bits
                             out.push(vec![0xE0 | ch, (bend & 0x7F) as u8, (bend >> 7) as u8]);
                         } else {
-                            let (a, b) = ((was.min(4095) >> 5) as u8, (is >> 5) as u8);
+                            let top = &mut self.tops[k];
+                            *top = (*top).max(is);
+                            let seven = |v: u16| ((u32::from(v.min(*top)) * 127 + u32::from(*top) / 2) / u32::from(*top)) as u8;
+                            let (a, b) = (seven(was.min(4095)), seven(is));
                             if a != b || first { out.push(vec![0xB0 | ch, cc, b]); }
                         }
                     }
@@ -334,6 +347,26 @@ mod tests {
         assert!(got.contains(&vec![0xE0, (bend & 0x7F) as u8, (bend >> 7) as u8]), "{got:?}");
         r[0x05..0x07].copy_from_slice(&4090u16.to_le_bytes());   // under one 7-bit step
         assert!(d.report(&r).is_empty());
+    }
+
+    /// A channel fader at the top of its real travel (~3200) is 127, so it
+    /// can meet a mixer fader parked at full; EQ HI is 0x27, LOW 0x2B.
+    #[test]
+    fn channel_faders_span_their_travel_and_the_eq_is_the_right_way_round() {
+        let mut d = Decoder::new();
+        let mut r = long();
+        d.report(&r);
+        r[0x13..0x15].copy_from_slice(&3190u16.to_le_bytes());   // volume A near its top
+        r[0x27..0x29].copy_from_slice(&4095u16.to_le_bytes());   // EQ HI A full
+        let got = d.report(&r);
+        assert!(got.contains(&vec![0xB0, 7, 127]), "{got:?}");
+        assert!(got.contains(&vec![0xB0, 8, 127]), "HI is CC 8: {got:?}");
+        r[0x13..0x15].copy_from_slice(&1600u16.to_le_bytes());   // half way
+        assert_eq!(d.report(&r), vec![vec![0xB0, 7, 64]]);
+        r[0x13..0x15].copy_from_slice(&4000u16.to_le_bytes());   // a unit that goes further: the range widens
+        assert_eq!(d.report(&r), vec![vec![0xB0, 7, 127]]);
+        r[0x13..0x15].copy_from_slice(&2000u16.to_le_bytes());
+        assert_eq!(d.report(&r), vec![vec![0xB0, 7, 64]]);
     }
 
     #[test]
