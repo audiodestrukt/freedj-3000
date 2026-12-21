@@ -62,6 +62,9 @@ pub struct Forward {
     sock: Option<(std::net::UdpSocket, Vec<std::net::SocketAddr>)>,
     /// Lamp messages from the decks fed, waiting for the next LED refresh.
     lamps: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Deck-picker syncs from the decks fed ([`super::map::PICK_SYNC`]):
+    /// taken by this deck's picker and passed on to every deck fed.
+    syncs: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Forward {
@@ -73,16 +76,20 @@ impl Forward {
                 .map_err(|e| log::warn!("surface {name}: forward {a}: {e}")).ok()).collect();
             let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| log::warn!("surface {name}: forward: {e}")).ok();
             let lamps: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let syncs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
             if let Some(s) = &sock {
                 log::info!("surface {name}: forwarding to {}", addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
                 if let (Ok(rx), Ok(ka)) = (s.try_clone(), s.try_clone()) {
-                    let (lamps2, to) = (Arc::clone(&lamps), addrs.clone());
+                    let (lamps2, syncs2, to) = (Arc::clone(&lamps), Arc::clone(&syncs), addrs.clone());
                     let _ = std::thread::Builder::new().name("surface-fwd-lamps".into()).spawn(move || {
                         let mut buf = [0u8; 1500];
                         while let Ok((n, from)) = rx.recv_from(&mut buf) {
                             if !to.iter().any(|t| t.port() == from.port()) { continue; }
                             let Some(midi) = opendeck_midihub::unframe(&buf[..n]) else { continue };
-                            if let Ok(mut l) = lamps2.lock() { l.extend(opendeck_midihub::messages(midi).into_iter().map(<[u8]>::to_vec)); }
+                            for m in opendeck_midihub::messages(midi) {
+                                let q = if m.len() == 3 && m[..2] == super::map::PICK_SYNC { &syncs2 } else { &lamps2 };
+                                if let Ok(mut l) = q.lock() { l.push(m.to_vec()); }
+                            }
                         }
                     });
                     let to = addrs.clone();
@@ -92,7 +99,7 @@ impl Forward {
                     });
                 }
             }
-            Forward { sock: sock.map(|s| (s, addrs)), lamps }
+            Forward { sock: sock.map(|s| (s, addrs)), lamps, syncs }
         }
         #[cfg(target_arch = "wasm32")]
         { let _ = (name, to); Forward::default() }
@@ -100,6 +107,7 @@ impl Forward {
 
     /// The lamp messages the fed decks sent since the last call.
     fn take_lamps(&self) -> Vec<Vec<u8>> { self.lamps.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default() }
+    fn take_syncs(&self) -> Vec<Vec<u8>> { self.syncs.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default() }
 
     /// Copy one message on.
     pub fn send(&self, msg: &[u8]) {
@@ -335,6 +343,7 @@ impl MidiSurface {
 
     /// Send any LED whose state changed.
     pub fn refresh_leds(&mut self) {
+        self.pick_tick();
         #[cfg(target_os = "linux")]
         if self.hid_dev.is_some() {
             let msgs = self.led_changes();
@@ -366,6 +375,29 @@ impl MidiSurface {
         for msg in self.led_changes().iter().map(|m| m.to_vec()).chain(relayed) {
             let Some(out) = self.output.as_mut() else { return };
             if let Err(e) = out.send(&msg) { log::debug!("surface {}: LED send: {e}", self.name); }
+        }
+    }
+
+    /// The deck picker's share of the tick: frame the picked deck at the
+    /// start, take syncs the fed decks sent back (and pass them on to all of
+    /// them), and when this deck is picked, report its browser opening or
+    /// closing by itself, upstream (to the hub) and to the decks it feeds.
+    fn pick_tick(&mut self) {
+        let browsing = self.ind.load() & super::bit::BROWSING != 0;
+        let relayed = self.fwd.take_syncs();
+        let (ev, sync) = {
+            let Ok(mut m) = self.mapper.lock() else { return };
+            for r in &relayed { m.picker.sync(r[2]); }
+            m.picker.tick(browsing)
+        };
+        for r in &relayed { self.fwd.send(r); }
+        if let Some(e) = ev { let _ = self.tx.send(e); }
+        let Some(msg) = sync else { return };
+        log::debug!("surface {}: deck picker: browser {}", self.name, if msg[2] > 0 { "open" } else { "closed" });
+        self.fwd.send(&msg);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(net) = &self.net {
+            if let Some(hub) = net.hub.lock().ok().and_then(|h| *h) { let _ = net.sock.send_to(&opendeck_midihub::frame(&msg), hub); }
         }
     }
 

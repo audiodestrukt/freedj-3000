@@ -60,6 +60,9 @@ pub mod bit {
     pub const KEY_LOCK: u32 = 1 << 6;
     pub const VINYL:    u32 = 1 << 7;
     pub const LINKED:   u32 = 1 << 8;
+    /// A list is on the screen (BROWSE, TAG LIST, SOURCE, HISTORY): for the
+    /// deck picker, which must know when the picked deck's browser closes.
+    pub const BROWSING: u32 = 1 << 9;
     /// Hot cue slot `n` is set: `HOT_CUE0 << n`.
     pub const HOT_CUE0: u32 = 1 << 16;
 }

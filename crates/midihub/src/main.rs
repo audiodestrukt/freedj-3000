@@ -71,6 +71,7 @@ fn main() {
         let (hub, out) = (hub.try_clone().expect("socket"), Arc::clone(&out));
         std::thread::spawn(move || loop {
             for m in hub.recv_return(Duration::from_millis(500)) {
+                if opendeck_midihub::is_pick_sync(&m) { hub.forward(&m); continue; }   // deck picker: to every deck
                 if verbose { eprintln!("led  {m:02X?}"); }
                 if let Some(o) = out.lock().unwrap().as_mut() { let _ = o.send(&m); }
             }
@@ -166,7 +167,11 @@ fn run_s2(hub: Arc<Hub>, verbose: bool) -> ! {
             let msgs = hub.recv_return(Duration::from_millis(500));
             let mut g = lamps.lock().unwrap();
             let (l, w) = &mut *g;
-            for m in &msgs { if verbose { eprintln!("led  {m:02X?}"); } l.midi(m); }
+            for m in &msgs {
+                if opendeck_midihub::is_pick_sync(m) { hub.forward(m); continue; }   // deck picker: to every deck
+                if verbose { eprintln!("led  {m:02X?}"); }
+                l.midi(m);
+            }
             if let Some(w) = w.as_mut() { for r in l.reports() { let _ = w.send(&r); } }
         });
     }

@@ -27,6 +27,14 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 pub const MAGIC: &[u8; 4] = b"ODMI";
+/// The deck picker's sync (CC 127 on channel 16; value 0 closed, 1 open):
+/// a deck sends it back like a lamp, and the hub passes it on to every deck
+/// instead of to the controller.  (OpenDeck's surface/map.rs has the same.)
+pub const PICK_SYNC: [u8; 2] = [0xBF, 0x7F];
+
+/// Is this message from a deck the picker's sync (for every deck) rather
+/// than a lamp (for the controller)?
+pub fn is_pick_sync(m: &[u8]) -> bool { m.len() == 3 && m[..2] == PICK_SYNC }
 /// The port decks listen on when an address leaves it out.
 pub const DEFAULT_PORT: u16 = 7000;
 /// How often the hub tells each deck it is there.

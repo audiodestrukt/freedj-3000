@@ -849,6 +849,9 @@ struct DeckApp {
     slip:              bool,
     zoom_level:        usize,     // index into ZOOM_LEVELS
     zoom_grid_mode:    bool,
+    /// A browse knob shared by several decks points at this one (`deck_pick`):
+    /// the screen is framed.
+    browse_picked:     bool,
     phase_ticks_view:  bool,
     /// Render the full physical faceplate (jog, fader, buttons) around the
     /// screen.  Off by default — the Pi/hardware target runs screen-only.
@@ -1399,6 +1402,7 @@ impl DeckApp {
             slip:              false,
             zoom_level:        ZOOM_DEFAULT,
             zoom_grid_mode:    std::env::var("OPENDECK_GRID_ADJUST").map(|v| v == "1").unwrap_or(false),   // dev: start in GRID ADJUST
+            browse_picked:     false,
             // Dev: OPENDECK_PHASE_VIEW=ticks starts in the alignment view (for captures).
             phase_ticks_view:  std::env::var("OPENDECK_PHASE_VIEW").map(|v| v == "ticks").unwrap_or(false),
             // The full deck (jog, keys, fader around the screen): the DECK
@@ -2293,6 +2297,7 @@ impl DeckApp {
             }
             Event::Ui(UiEvent::PanelKey { key, pressed }) => self.panel_key(key, pressed),
             Event::Ui(UiEvent::PanelTouch { x, y, down }) => self.panel_touch.push((x, y, down)),
+            Event::Ui(UiEvent::BrowsePicked(on)) => self.browse_picked = on,
             Event::Ui(UiEvent::ShowBrowse(on)) => {
                 if let Some(m) = nav::follow_browse_level(self.screen_mode, on) {
                     if m == ScreenMode::Browse { self.browser.refresh(); }
@@ -4885,12 +4890,22 @@ impl DeckApp {
         let phone_ref = phone_layout.as_ref();
         let chrome = &mut self.chrome;
         self.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(cdj3000::KEEP_BELOW), below));
-        let mut output = self.egui_ctx.run(raw, |ctx| match &lay3k {
-            Some(l) => {
-                cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch);
-                if let Some(pl) = &peer_layout { cdj3000::peer_panel(ctx, peer_deck.as_ref(), pl); }
+        let picked_frame = self.browse_picked.then(|| lay3k.as_ref().map_or(lay.screen, |l| l.screen));
+        let mut output = self.egui_ctx.run(raw, |ctx| {
+            match &lay3k {
+                Some(l) => {
+                    cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch);
+                    if let Some(pl) = &peer_layout { cdj3000::peer_panel(ctx, peer_deck.as_ref(), pl); }
+                }
+                None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
             }
-            None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
+            // The shared browse knob points here (`deck_pick`): an orange
+            // frame round the screen.
+            if let Some(r) = picked_frame {
+                let w = (r.height() * 0.012).max(3.0);
+                ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("browse-picked")))
+                    .rect_stroke(r.shrink(w / 2.0), 0.0, egui::Stroke::new(w, egui::Color32::from_rgb(0xFF, 0x8C, 0x1A)));
+            }
         });
         perf_accum("egui_run", _t_run.elapsed());
         // LIGHT MODE: mirror the screen's lightness (the shader does the
@@ -4988,7 +5003,8 @@ impl DeckApp {
             tempo_range: self.settings.tempo_range, quantize: self.settings.quantize,
             slip_shadow,
         };
-        self.indicators.store(surface_bits(&flags, playing, self.transport.cued));
+        let browsing = matches!(self.screen_mode, ScreenMode::Browse | ScreenMode::TagList | ScreenMode::Source | ScreenMode::History);
+        self.indicators.store(surface_bits(&flags, playing, self.transport.cued) | if browsing { surface::bit::BROWSING } else { 0 });
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
         snap.cols_visible = Self::cols_for(self.settings.skin, self.zoom_level);

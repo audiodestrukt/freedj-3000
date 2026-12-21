@@ -73,6 +73,97 @@ pub struct Mapper {
     /// Buttons currently down: which bindings fired on their press, so the
     /// release goes to the same ones even if SHIFT changed in between.
     held: Vec<(Key, Vec<usize>)>,
+    /// One browse knob for several decks (`deck_pick`).
+    pub picker: Picker,
+}
+
+/// The sync message of the deck picker: CC 127 on channel 16, value 0 =
+/// the picked deck's browser closed, 1 = open.  The picked deck sends it
+/// back (as a lamp would go) when its browser opens or closes by itself
+/// (a track loaded, BACK, the screen); forward and opendeck-hub relay it
+/// to every deck, so they all agree whether a turn picks or scrolls.
+pub const PICK_SYNC: [u8; 2] = [0xBF, 0x7F];
+
+/// `deck_pick` / `deck_pick_push`: which of `decks` decks the shared browse
+/// knob drives.  Every deck runs the same machine on the same messages, so
+/// they agree without talking, except for the one thing only the picked
+/// deck can see, its browser closing, which [`PICK_SYNC`] carries.
+pub struct Picker {
+    decks: u8,
+    me: u8,
+    picked: u8,
+    open: bool,
+    /// When this deck opened its browser from the knob: its screen takes a
+    /// frame or two to show it, so a closed browser isn't believed at once.
+    opened_at: Option<opendeck_types::time::Instant>,
+    pushed_at: Option<opendeck_types::time::Instant>,
+    used: bool,
+    started: bool,
+}
+
+/// A push held this long is BACK, not LOAD.
+const LONG_PUSH: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Picker {
+    fn new(s: &Surface, deck: Deck) -> Picker {
+        let used = s.encoder.iter().any(|e| e.action().is_ok_and(|a| a == Action::DeckPick));
+        Picker { decks: s.decks.unwrap_or(1).max(1), me: if deck == Deck::A { 0 } else { 1 }, picked: 0, open: false,
+            opened_at: None, pushed_at: None, used, started: false }
+    }
+    pub fn mine(&self) -> bool { self.picked == self.me }
+    pub fn is_open(&self) -> bool { self.open }
+
+    fn turn(&mut self, d: i32) -> Vec<Event> {
+        if self.open {
+            return if self.mine() { vec![deck(ControlEvent::BrowseEncoderDelta { delta: d })] } else { Vec::new() };
+        }
+        let was = self.mine();
+        self.picked = (i32::from(self.picked) + d).rem_euclid(i32::from(self.decks)) as u8;
+        if self.mine() != was { vec![ui(UiEvent::BrowsePicked(self.mine()))] } else { Vec::new() }
+    }
+
+    fn press(&mut self) -> Vec<Event> {
+        if !self.open {
+            self.open = true;
+            self.opened_at = Some(opendeck_types::time::Instant::now());
+            self.pushed_at = None;   // this press opened it: its release does nothing
+            return if self.mine() { vec![ui(UiEvent::ShowBrowse(true))] } else { Vec::new() };
+        }
+        self.pushed_at = Some(opendeck_types::time::Instant::now());
+        Vec::new()
+    }
+
+    fn release(&mut self) -> Vec<Event> {
+        let Some(t) = self.pushed_at.take() else { return Vec::new() };
+        if !self.mine() { return Vec::new(); }
+        vec![deck(if t.elapsed() >= LONG_PUSH { ControlEvent::Back } else { ControlEvent::Load })]
+    }
+
+    /// The picked deck reported its browser open (1) or closed (0).
+    pub fn sync(&mut self, v: u8) {
+        self.open = v > 0;
+        if !self.open { self.opened_at = None; self.pushed_at = None; }
+    }
+
+    /// Once per LED refresh, with whether this deck's browser is showing.
+    /// The first call frames the picked deck; after that, the picked deck
+    /// reports its browser opening or closing by itself (a load, BACK at the
+    /// top, the screen): the [`PICK_SYNC`] message to send, if any.
+    pub fn tick(&mut self, browsing: bool) -> (Option<Event>, Option<[u8; 3]>) {
+        if !self.used { return (None, None); }
+        let first = (!self.started).then(|| { self.started = true; ui(UiEvent::BrowsePicked(self.mine() && self.decks > 1)) });
+        if !self.mine() { return (first, None); }
+        let settling = self.opened_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400));
+        if self.open && !browsing && !settling {
+            self.open = false; self.opened_at = None; self.pushed_at = None;
+            return (first, Some([PICK_SYNC[0], PICK_SYNC[1], 0]));
+        }
+        if !self.open && browsing {
+            self.open = true;
+            return (first, Some([PICK_SYNC[0], PICK_SYNC[1], 1]));
+        }
+        (first, None)
+    }
 }
 
 fn deck_ok(d: Option<Deck>, mine: Deck) -> bool { d.is_none_or(|d| d == mine) }
@@ -95,7 +186,7 @@ impl Mapper {
             cc_lsb: f.cc_lsb, channel: f.channel, invert: f.invert, center_detent: f.center_detent,
             action: f.action().expect("validated at parse"), msb: 0,
         })).collect();
-        Mapper { buttons, encoders, faders, shift: false, held: Vec::new() }
+        Mapper { buttons, encoders, faders, shift: false, held: Vec::new(), picker: Picker::new(s, deck) }
     }
 
     pub fn shift_held(&self) -> bool { self.shift }
@@ -111,6 +202,7 @@ impl Mapper {
         for &i in &idx {
             let action = self.buttons[i].action.clone();
             if action == Action::Shift { self.shift = true; }
+            if action == Action::DeckPickPush { out.extend(self.picker.press()); continue; }
             out.extend(press_events(&action));
         }
         if !idx.is_empty() && !as_note_off {
@@ -127,6 +219,7 @@ impl Mapper {
         for i in idx {
             let action = self.buttons[i].action.clone();
             if action == Action::Shift { self.shift = false; }
+            if action == Action::DeckPickPush { out.extend(self.picker.release()); continue; }
             out.extend(release_events(&action));
         }
         out
@@ -142,6 +235,7 @@ impl Mapper {
         for i in chosen {
             let e = &mut self.encoders[i];
             let d = if e.reverse { -steps } else { steps };
+            if e.action == Action::DeckPick { out.extend(self.picker.turn(d)); continue; }
             if e.scale < 1.0 && matches!(e.action, Action::Jog | Action::Browse) {
                 // Less than a step per tick: add up, send the whole steps.
                 if e.carry != 0.0 && (e.carry > 0.0) != (d > 0) { e.carry = 0.0; }   // turned back
@@ -182,6 +276,7 @@ impl Mapper {
     }
 
     pub fn cc(&mut self, ch: u8, cc: u8, value: u8) -> Vec<Event> {
+        if [0xB0 | ch, cc] == PICK_SYNC { self.picker.sync(value); return Vec::new(); }
         let key = Key::Cc(cc, ch);
         let mut out = Vec::new();
         // Buttons on a CC: ≥ 64 is down.
@@ -354,7 +449,8 @@ fn press_events(a: &Action) -> Vec<Event> {
         PerformDelete => one(ui(UiEvent::PerformDelete)),
         TagTrack      => one(ui(UiEvent::TagTrack)),
         // Continuous actions have no press.
-        Jog | Browse | Tempo | Needle => Vec::new(),
+        Jog | Browse | Tempo | Needle | DeckPick => Vec::new(),
+        DeckPickPush => Vec::new(),   // the Mapper's picker handles it
     }
 }
 
@@ -602,5 +698,75 @@ mod tests {
         assert!(m.note_on(0, 0x10, 100).is_empty());
         assert!(matches!(decks(m.note_on(0, 0x11, 100))[..], [CE::Cue { pressed: true }]));
         assert!(matches!(decks(m.note_off(0, 0x20))[..], [CE::Load]));                       // untagged: both decks
+    }
+}
+
+
+/// One browse knob, two decks (Dan's rig: an S2 on deck A, deck B through
+/// it): both decks hear every message and must agree which one a turn
+/// drives.  Only the picked deck can see its browser close, so it says so.
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    use crate::surface::config::SurfaceFile;
+
+    const S: &str = "[[surface]]\nname = \"x\"\ndecks = 2\n[surface.midi]\nport = \"x\"\n\
+        [[surface.encoder]]\ncc = 4\nchannel = 2\naction = \"deck_pick\"\n\
+        [[surface.button]]\nnote = 1\nchannel = 2\naction = \"deck_pick_push\"\n";
+
+    fn pair() -> (Mapper, Mapper) {
+        let s = &SurfaceFile::parse(S).unwrap().surface[0];
+        (Mapper::new(s, Deck::A), Mapper::new(s, Deck::B))
+    }
+    fn both(a: &mut Mapper, b: &mut Mapper, f: impl Fn(&mut Mapper) -> Vec<Event>) -> (Vec<Event>, Vec<Event>) { (f(a), f(b)) }
+    fn turn(m: &mut Mapper, n: i32) -> Vec<Event> { m.cc(2, 4, if n >= 0 { n as u8 } else { (128 + n) as u8 }) }
+    fn push(m: &mut Mapper) -> Vec<Event> { let mut v = m.note_on(2, 1, 127); v.extend(m.note_off(2, 1)); v }
+    fn is(e: &[Event], want: &str) -> bool { format!("{e:?}").contains(want) }
+
+    #[test]
+    fn turn_picks_push_opens_turn_scrolls_push_loads() {
+        let (mut a, mut b) = pair();
+        // At the start deck A is picked: framed, B not.
+        assert!(matches!(a.picker.tick(false).0, Some(Event::Ui(UiEvent::BrowsePicked(true)))));
+        assert!(matches!(b.picker.tick(false).0, Some(Event::Ui(UiEvent::BrowsePicked(false)))));
+        // Turn: B is picked.
+        let (ea, eb) = both(&mut a, &mut b, |m| turn(m, 1));
+        assert!(is(&ea, "BrowsePicked(false)") && is(&eb, "BrowsePicked(true)"));
+        // Push: B's browser opens, A does nothing.
+        let (ea, eb) = both(&mut a, &mut b, push);
+        assert!(ea.is_empty() && is(&eb, "ShowBrowse(true)"), "{ea:?} {eb:?}");
+        // Turn: B scrolls, A stays put (and doesn't change the pick).
+        let (ea, eb) = both(&mut a, &mut b, |m| turn(m, 2));
+        assert!(ea.is_empty() && is(&eb, "BrowseEncoderDelta { delta: 2 }"), "{ea:?} {eb:?}");
+        // Push: B loads.
+        let (ea, eb) = both(&mut a, &mut b, push);
+        assert!(ea.is_empty() && is(&eb, "Load"), "{ea:?} {eb:?}");
+        // B's track loaded, its browser closed: B tells everyone (after the settle time).
+        std::thread::sleep(std::time::Duration::from_millis(420));
+        let (_, sync) = b.picker.tick(false);
+        let sync = sync.expect("B reports its browser closed");
+        assert_eq!(sync, [0xBF, 0x7F, 0]);
+        assert!(a.cc(15, 0x7F, sync[2]).is_empty());       // A hears it (through forward / the hub)
+        // Turn picks again, on both: A.
+        let (ea, eb) = both(&mut a, &mut b, |m| turn(m, -1));
+        assert!(is(&ea, "BrowsePicked(true)") && is(&eb, "BrowsePicked(false)"), "{ea:?} {eb:?}");
+    }
+
+    #[test]
+    fn a_long_push_is_back_and_the_browser_just_opened_is_not_taken_for_closed() {
+        let (mut a, _) = pair();
+        a.picker.tick(false);
+        assert!(is(&push(&mut a), "ShowBrowse(true)"));
+        // The screen hasn't shown it yet: not reported closed.
+        assert_eq!(a.picker.tick(false).1, None);
+        assert_eq!(a.picker.tick(true).1, None, "open and showing: nothing to say");
+        let _ = a.note_on(2, 1, 127);
+        std::thread::sleep(LONG_PUSH + std::time::Duration::from_millis(20));
+        assert!(is(&a.note_off(2, 1), "Back"));
+        // A browser opened from the screen is reported open, so turns scroll it.
+        let (mut a, _) = pair();
+        a.picker.tick(false);
+        assert_eq!(a.picker.tick(true).1, Some([0xBF, 0x7F, 1]));
+        assert!(is(&turn(&mut a, 1), "BrowseEncoderDelta"));
     }
 }

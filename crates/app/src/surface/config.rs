@@ -36,6 +36,9 @@ pub struct Surface {
     /// DJ2Go reached through opendeck-hub is `like = "dj2go"` plus
     /// `[surface.midi] udp = ":7000"`.
     pub like: Option<String>,
+    /// How many decks share this controller, for `deck_pick` (one browse
+    /// knob picking which deck's browser it drives).  Default 1.
+    pub decks: Option<u8>,
     pub midi: Option<MidiTransport>,
     pub i2c:  Option<I2cTransport>,
     #[serde(default)] pub button:  Vec<Button>,
@@ -288,7 +291,7 @@ pub enum ActionName {
     TempoNudge, Load, Back, Eject, Shift, Cue, HotCue, JogTouch,
     SlipReverse, Reverse, Forward, BeatJumpBack, BeatJumpForward, Quantize,
     TimeMode, AutoCue, WaveColor, PhaseView, Zoom, Screen, PerformMode, PerformBank, PerformDelete, TagTrack,
-    Jog, Browse, Tempo, Needle,
+    Jog, Browse, Tempo, Needle, DeckPick, DeckPickPush,
 }
 
 /// The parameter fields a control table may carry.
@@ -334,6 +337,7 @@ pub fn resolve(n: ActionName, p: Params) -> Result<Action, String> {
         N::PerformMode => Action::PerformMode { mode: p.mode.ok_or_else(|| need("mode"))? },
         N::PerformBank => Action::PerformBank, N::PerformDelete => Action::PerformDelete, N::TagTrack => Action::TagTrack,
         N::Jog => Action::Jog, N::Browse => Action::Browse, N::Tempo => Action::Tempo, N::Needle => Action::Needle,
+        N::DeckPick => Action::DeckPick, N::DeckPickPush => Action::DeckPickPush,
     };
     // Anything set that the action did not consume is a stray.
     let takes = |f: &str| matches!((n, f),
@@ -426,6 +430,13 @@ pub enum Action {
     Jog,
     /// The browse knob.
     Browse,
+    /// One browse knob for several decks (`decks = N` on the surface):
+    /// turning picks a deck (its screen framed) while no browser is open,
+    /// and scrolls the open one.
+    DeckPick,
+    /// Its push: opens the picked deck's browser; in it, a push loads (or
+    /// enters a folder), a long push (half a second) is BACK.
+    DeckPickPush,
     // ── faders ───────────────────────────────────────────────────────────────
     /// The tempo fader (absolute).
     Tempo,
@@ -449,7 +460,7 @@ impl Action {
     pub fn allowed_on(&self, kind: Kind) -> bool {
         use Action::*;
         match self {
-            Jog | Browse => kind == Kind::Encoder,
+            Jog | Browse | DeckPick => kind == Kind::Encoder,
             Tempo | Needle => kind == Kind::Fader,
             TempoNudge { .. } | Zoom { .. } | BeatJump { .. } => matches!(kind, Kind::Button | Kind::Encoder),
             _ => kind == Kind::Button,

@@ -366,10 +366,19 @@ shows = "hot_cue_3"
 deck = "B"
 
 # ── Shared ─────────────────────────────────────────────────────────────────
+# The browse knob picks a deck, its push opens that deck's browser; in it the
+# knob scrolls, a push loads (or enters a folder) and a long push is BACK.
+# With several decks on one S2 (opendeck-hub, or forward), set `decks = 2`
+# on the surface: turning then steps between them, the picked deck framed.
 [[surface.encoder]]
 cc = 4
 channel = 2
-action = "browse"
+action = "deck_pick"
+
+[[surface.button]]
+note = 1
+channel = 2
+action = "deck_pick_push"
 
 [[surface.led]]
 note = 1

@@ -79,6 +79,9 @@ pub enum UiEvent {
     /// Open (true) or close BROWSE outright, for surfaces that report BROWSE
     /// as a level (a CDJ-3000 over lanhid) rather than a toggling key.
     ShowBrowse(bool),
+    /// A browse knob shared by several decks (`deck_pick`) now points at
+    /// this deck (true) or away from it: the screen is framed while it does.
+    BrowsePicked(bool),
     /// A CDJ-3000 panel key went down or up, by cdj3k-emu's name for it
     /// (`"PLAY"`, `"HOT_C"`, `"SEARCH_NEXT"`…).  From the deck's own sub-CPU
     /// (`surface::subucom`); `DeckApp` gives it the faceplate's behaviour.
