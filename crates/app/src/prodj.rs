@@ -749,8 +749,8 @@ pub fn beat_is_twin(recent: &mut RecentBeats, player: u8, beat_in_bar: u8, perio
 fn bind_shared(port: u16) -> Option<UdpSocket> {
     // Shared with other ProDJ Link tools (prolink_virtual_cdj, dysentery, a
     // second freedj instance): see opendeck_net::bind_shared_udp.
-    let bound = match link_addr() {
-        Some(a) => opendeck_net::bind_shared_udp_at(a, port),
+    let bound = match own_addr() {
+        Some((a, _)) => opendeck_net::bind_shared_udp_at(*a, port),
         None => opendeck_net::bind_shared_udp(port),
     };
     let sock = bound
@@ -786,10 +786,38 @@ fn parse_link_addr(v: &str) -> Option<Ipv4Addr> {
 
 const LOOPBACK_BCAST: Ipv4Addr = Ipv4Addr::new(127, 255, 255, 255);
 
+/// The address this OpenDeck binds its Link ports at, and the broadcast
+/// addresses it binds beside it, when it has one of its own: the loopback
+/// test address (`OPENDECK_LINK_ADDR`), or the interface Link is pinned to
+/// (`OPENDECK_LINK_IFACE`).  Bound at every address instead, two OpenDecks
+/// on one machine shared each port, and the kernel gave a status sent to
+/// one of them to whichever socket it liked: on a rig with two decks on one
+/// desktop (Dan's S2 driving a TrimUI, 2026-12-21) neither heard the
+/// other's status, both took master and stayed master, and the handheld
+/// following them flipped between them several times a second.
+fn own_addr() -> Option<&'static (Ipv4Addr, Vec<Ipv4Addr>)> {
+    static OWN: std::sync::OnceLock<Option<(Ipv4Addr, Vec<Ipv4Addr>)>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        if let Some(a) = link_addr() { return Some((a, vec![LOOPBACK_BCAST])); }
+        let (_, ip, mask) = pinned_iface()?;
+        own_addr_for(*ip, *mask)
+    }).as_ref()
+}
+
+/// [`own_addr`] for a pinned interface at `ip` / `mask`: its own address,
+/// with its subnet's broadcast and the limited broadcast beside it (players
+/// send to either).  None for the loopback fallback, which binds as before.
+fn own_addr_for(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<(Ipv4Addr, Vec<Ipv4Addr>)> {
+    if ip.is_loopback() || ip.is_unspecified() { return None; }
+    let mut b: Vec<Ipv4Addr> = broadcast_for(ip, mask, None).into_iter().collect();
+    b.push(Ipv4Addr::BROADCAST);
+    Some((ip, b))
+}
+
 /// A socket to send Link from: at our own loopback address when there is
 /// one (so peers see where it came from), else any.
 fn send_socket() -> std::io::Result<UdpSocket> {
-    let s = UdpSocket::bind(SocketAddr::from((link_addr().unwrap_or(Ipv4Addr::UNSPECIFIED), 0)))?;
+    let s = UdpSocket::bind(SocketAddr::from((own_addr().map(|o| o.0).unwrap_or(Ipv4Addr::UNSPECIFIED), 0)))?;
     let _ = s.set_broadcast(true);
     Ok(s)
 }
@@ -990,18 +1018,18 @@ fn spawn(name: &str, port: u16, sock: UdpSocket, f: impl FnMut(&[u8], SocketAddr
 }
 
 fn listen_loop(name: &str, port: u16, sock: UdpSocket, f: impl FnMut(&[u8], SocketAddr) + Send + 'static) -> Option<thread::JoinHandle<()>> {
-    match link_addr() {
-        Some(_) => listen_two(name, port, sock, f),
+    match own_addr() {
+        Some((_, bcasts)) => listen_two(name, port, sock, bcasts, f),
         None => listen_one(name, port, sock, f),
     }
 }
 
-/// With an own loopback address: the socket at that address has the
-/// unicasts, one at 127.255.255.255 the broadcasts. A thread reads each,
-/// and the handler runs on one thread, in arrival order.
-fn listen_two(name: &str, port: u16, sock: UdpSocket, mut f: impl FnMut(&[u8], SocketAddr) + Send + 'static) -> Option<thread::JoinHandle<()>> {
-    let bc = opendeck_net::bind_shared_udp_at(LOOPBACK_BCAST, port)
-        .map_err(|e| log::warn!("ProDJ Link: cannot bind {LOOPBACK_BCAST}:{port}: {e}")).ok();
+/// With an own address ([`own_addr`]): the socket at that address has the
+/// unicasts, one at each broadcast address the broadcasts. A thread reads
+/// each, and the handler runs on one thread, in arrival order.
+fn listen_two(name: &str, port: u16, sock: UdpSocket, bcasts: &[Ipv4Addr], mut f: impl FnMut(&[u8], SocketAddr) + Send + 'static) -> Option<thread::JoinHandle<()>> {
+    let bc: Vec<UdpSocket> = bcasts.iter().filter_map(|b| opendeck_net::bind_shared_udp_at(*b, port)
+        .map_err(|e| log::warn!("ProDJ Link: cannot bind {b}:{port}: {e}")).ok()).collect();
     let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, SocketAddr, Instant)>();
     for (i, s) in std::iter::once(sock).chain(bc).enumerate() {
         let tx = tx.clone();
@@ -3159,6 +3187,30 @@ mod listener_tests {
         }
     }
     /// A playing deck's status, with a track at `bpm` and `pitch`.
+    /// Pinned to a LAN interface, Link binds at its own address and the
+    /// two broadcast addresses, so a status meant for another OpenDeck on
+    /// the same machine isn't read by this one; pinned to the loopback
+    /// fallback, it binds as before.
+    #[test]
+    fn a_pinned_interface_binds_its_own_address_and_the_broadcasts() {
+        let (ip, b) = own_addr_for(Ipv4Addr::new(192, 168, 68, 51), Ipv4Addr::new(255, 255, 252, 0)).unwrap();
+        assert_eq!(ip, Ipv4Addr::new(192, 168, 68, 51));
+        assert_eq!(b, vec![Ipv4Addr::new(192, 168, 71, 255), Ipv4Addr::BROADCAST]);
+        assert!(own_addr_for(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)).is_none());
+        // And on a real interface, two sockets at two addresses on one port
+        // each get only the datagrams sent to them.
+        let a = opendeck_net::bind_shared_udp_at(Ipv4Addr::new(127, 0, 0, 2), 0).unwrap();
+        let port = a.local_addr().unwrap().port();
+        let b = opendeck_net::bind_shared_udp_at(Ipv4Addr::new(127, 0, 0, 3), port).unwrap();
+        for s in [&a, &b] { s.set_read_timeout(Some(Duration::from_millis(300))).unwrap(); }
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"to-b", (Ipv4Addr::new(127, 0, 0, 3), port)).unwrap();
+        let mut buf = [0u8; 16];
+        let n = b.recv_from(&mut buf).unwrap().0;
+        assert_eq!(&buf[..n], b"to-b");
+        assert!(a.recv_from(&mut buf).is_err(), "A never sees B's status");
+    }
+
     fn fields(master: bool, bpm: f32, pitch: f32, handoff_to: Option<u8>, sync_counter: u32) -> StatusFields {
         StatusFields {
             track: Some(TrackRef { player: 2, slot: 3, kind: 1, id: 7 }), serving: false,
