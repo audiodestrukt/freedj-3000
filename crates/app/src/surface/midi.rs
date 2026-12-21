@@ -292,9 +292,11 @@ impl MidiSurface {
         self.hid_dev = Some(HidDev { writer, lamps: Lamps::new(), alive });
     }
 
+    /// The S2 is read through hidraw, Linux only for now.  The built-in
+    /// preset is there on every platform, so elsewhere it just stays quiet.
     #[cfg(not(target_os = "linux"))]
     fn open_hid(&mut self) {
-        if !self.announced_missing { log::warn!("surface {}: hid = \"s2\" reads hidraw, Linux only for now", self.name); self.announced_missing = true; }
+        if !self.announced_missing { log::debug!("surface {}: hid = \"s2\" reads hidraw, Linux only for now", self.name); self.announced_missing = true; }
     }
 
     /// The UDP address a hub-fed surface listens on (tests bind port 0).
