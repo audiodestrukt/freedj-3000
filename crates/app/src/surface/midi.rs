@@ -61,7 +61,7 @@ pub struct MidiSurface {
 #[derive(Default)]
 pub struct Forward {
     #[cfg(not(target_arch = "wasm32"))]
-    sock: Option<(std::net::UdpSocket, Vec<std::net::SocketAddr>)>,
+    sock: Option<(std::net::UdpSocket, Targets)>,
     /// Lamp messages from the decks fed, waiting for the next LED refresh.
     lamps: Arc<Mutex<Vec<Vec<u8>>>>,
     /// Deck-picker syncs from the decks fed ([`super::map::PICK_SYNC`]):
@@ -74,19 +74,22 @@ impl Forward {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if to.is_empty() { return Forward::default(); }
-            let addrs: Vec<_> = to.iter().filter_map(|a| opendeck_midihub::resolve(a)
+            let auto = to.iter().any(|a| a.trim().eq_ignore_ascii_case(AUTO));
+            let fixed: Vec<_> = to.iter().filter(|a| !a.trim().eq_ignore_ascii_case(AUTO)).filter_map(|a| opendeck_midihub::resolve(a)
                 .map_err(|e| log::warn!("surface {name}: forward {a}: {e}")).ok()).collect();
+            let targets = Targets { fixed, auto };
             let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| log::warn!("surface {name}: forward: {e}")).ok();
             let lamps: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
             let syncs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
             if let Some(s) = &sock {
-                log::info!("surface {name}: forwarding to {}", addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                log::info!("surface {name}: forwarding to {}{}", targets.fixed.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+                    if auto { " + every OpenDeck on Link and the AES67 mixer (auto)" } else { "" });
                 if let (Ok(rx), Ok(ka)) = (s.try_clone(), s.try_clone()) {
-                    let (lamps2, syncs2, to) = (Arc::clone(&lamps), Arc::clone(&syncs), addrs.clone());
+                    let (lamps2, syncs2, to) = (Arc::clone(&lamps), Arc::clone(&syncs), targets.clone());
                     let _ = std::thread::Builder::new().name("surface-fwd-lamps".into()).spawn(move || {
                         let mut buf = [0u8; 1500];
                         while let Ok((n, from)) = rx.recv_from(&mut buf) {
-                            if !to.iter().any(|t| t.port() == from.port()) { continue; }
+                            if !to.now().iter().any(|t| t.port() == from.port()) { continue; }
                             let Some(midi) = opendeck_midihub::unframe(&buf[..n]) else { continue };
                             for m in opendeck_midihub::messages(midi) {
                                 let q = if m.len() == 3 && m[..2] == super::map::PICK_SYNC { &syncs2 } else { &lamps2 };
@@ -94,14 +97,14 @@ impl Forward {
                             }
                         }
                     });
-                    let to = addrs.clone();
+                    let to = targets.clone();
                     let _ = std::thread::Builder::new().name("surface-fwd-keepalive".into()).spawn(move || loop {
-                        for a in &to { let _ = ka.send_to(opendeck_midihub::MAGIC, a); }
+                        for a in &to.now() { let _ = ka.send_to(opendeck_midihub::MAGIC, a); }
                         std::thread::sleep(opendeck_midihub::KEEPALIVE);
                     });
                 }
             }
-            Forward { sock: sock.map(|s| (s, addrs)), lamps, syncs }
+            Forward { sock: sock.map(|s| (s, targets)), lamps, syncs }
         }
         #[cfg(target_arch = "wasm32")]
         { let _ = (name, to); Forward::default() }
@@ -116,10 +119,47 @@ impl Forward {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((s, to)) = &self.sock {
             let pkt = opendeck_midihub::frame(msg);
-            for a in to { let _ = s.send_to(&pkt, a); }
+            for a in &to.now() { let _ = s.send_to(&pkt, a); }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = msg;
+    }
+}
+
+/// `forward = ["auto"]`: send to whatever the deck has found instead of
+/// a typed address.
+pub const AUTO: &str = "auto";
+
+/// Where `forward = ["auto"]` sends, kept current by the deck from what it
+/// hears on Link ([`set_auto_targets`]).
+fn auto_targets() -> &'static Mutex<Vec<std::net::SocketAddr>> {
+    static T: std::sync::OnceLock<Mutex<Vec<std::net::SocketAddr>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// The decks and mixer `forward = ["auto"]` reaches now: every other
+/// OpenDeck on Link and the host the audio goes to, each at the hub port.
+pub fn set_auto_targets(mut to: Vec<std::net::SocketAddr>) {
+    to.sort(); to.dedup();
+    if let Ok(mut t) = auto_targets().lock() {
+        if *t != to { log::info!("controller forward (auto): {}", if to.is_empty() { "nobody yet".into() } else { to.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ") }); }
+        *t = to;
+    }
+}
+
+/// A forward's targets: the typed ones, plus the auto ones when asked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct Targets { fixed: Vec<std::net::SocketAddr>, auto: bool }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Targets {
+    fn now(&self) -> Vec<std::net::SocketAddr> {
+        let mut v = self.fixed.clone();
+        if self.auto {
+            for a in auto_targets().lock().map(|t| t.clone()).unwrap_or_default() { if !v.contains(&a) { v.push(a); } }
+        }
+        v
     }
 }
 
@@ -701,6 +741,48 @@ mod hub_tests {
     /// Overdeck: a surface with `forward` copies every message it gets,
     /// the deck's own and the mixer's, while the deck still acts on its own.
     /// And `name = "s2"`, `like = "s2"` keeps the preset's controls.
+    #[test]
+    /// deploy/r36/controllers-s2-pair.toml, the file both R36s of an S2
+    /// pair carry: the S2 itself forwarding to whoever Link finds, and the
+    /// S2 from the other unit over the network, both two-deck.
+    fn the_r36_s2_pair_file_loads() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/r36/controllers-s2-pair.toml");
+        let f = super::super::load(Some(&p));
+        let hid = f.surface.iter().find(|s| s.name == "s2").unwrap().midi.clone().unwrap();
+        let net = f.surface.iter().find(|s| s.name == "s2-net").unwrap();
+        assert_eq!((hid.hid.as_deref(), hid.forward.as_slice()), (Some("s2"), &["auto".to_string()][..]));
+        assert_eq!(net.midi.as_ref().unwrap().udp.as_deref(), Some("0.0.0.0:7000"));
+        assert!(f.surface.iter().filter(|s| s.name.starts_with("s2")).all(|s| s.decks == Some(2) && !s.button.is_empty()));
+    }
+
+    #[test]
+    /// `forward = ["auto"]`: no address typed; the messages reach whoever
+    /// the deck found on Link, and follow when that changes.
+    fn an_auto_forward_goes_where_the_deck_found_others() {
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let toml = "[[surface]]\nname = \"s2\"\nlike = \"s2\"\n[surface.midi]\nudp = \"127.0.0.1:0\"\nforward = [\"auto\"]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("controllers.toml");
+        std::fs::write(&p, toml).unwrap();
+        let mut f = super::super::load(Some(&p));
+        let s = f.surface.drain(..).find(|s| s.name == "s2").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut m = MidiSurface::new(s, Deck::A, tx, Arc::new(Indicators::default()));
+        m.reconcile(&[]);
+        set_auto_targets(vec![other.local_addr().unwrap()]);
+        let hub = Hub::new("127.0.0.1:0", vec![m.udp_addr().unwrap()]).unwrap();
+        let mut buf = [0u8; 64];
+        let want = opendeck_midihub::frame(&[0xB2, 1, 0]);
+        let mut got = false;
+        for _ in 0..20 {
+            hub.forward(&[0xB2, 1, 0]);
+            match other.recv_from(&mut buf) { Ok((n, _)) if buf[..n] == want[..] => { got = true; break; } _ => {} }
+        }
+        set_auto_targets(Vec::new());
+        assert!(got, "the crossfader reached the deck found on Link");
+    }
+
     #[test]
     fn a_surface_forwards_what_it_gets_and_still_plays_its_deck() {
         let mixer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

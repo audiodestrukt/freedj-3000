@@ -1,0 +1,24 @@
+# The same file on both R36s.  Whichever one has the S2 plugged in (through
+# a powered hub, with the Ethernet adapter) reads it and sends every control
+# on to the other OpenDeck it hears on Link and to the mixer the audio goes
+# to (the Overdeck on the Brick): no addresses to type.
+# Each R36 plays the half its player number gives it: player 1 the left
+# (deck A), player 2 the right (deck B).  The browse knob picks which deck
+# it browses.
+
+# The S2 itself, when it is plugged in here.
+[[surface]]
+name = "s2"
+like = "s2"
+decks = 2
+[surface.midi]
+hid = "s2"
+forward = ["auto"]
+
+# The S2 on the other R36, arriving over the network.
+[[surface]]
+name = "s2-net"
+like = "s2"
+decks = 2
+[surface.midi]
+udp = "0.0.0.0:7000"

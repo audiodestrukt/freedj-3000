@@ -6545,6 +6545,38 @@ pub struct Config {
 
 /// What a deck inside a plugin host shares with the plugin.
 /// `OPENDECK_SURFACES`: anything but `off` / `0` / `false` opens them.
+/// OPENDECK_DECK or `--deck` named the controller side.
+fn deck_side_given() -> bool {
+    std::env::var_os("OPENDECK_DECK").is_some() || std::env::args().any(|a| a == "--deck")
+}
+
+/// A lone deck's half of a two-deck controller: odd players left, even right.
+fn side_for_player(player: u8) -> surface::config::Deck {
+    if player % 2 == 0 { surface::config::Deck::B } else { surface::config::Deck::A }
+}
+
+/// The mixer the audio goes to, when it is one host (`OPENDECK_OUT=aes67`
+/// with a unicast `OPENDECK_AES67_DEST`): it takes the controller's mixer
+/// half too.
+#[cfg(not(target_arch = "wasm32"))]
+fn aes67_mixer_host() -> Option<std::net::Ipv4Addr> {
+    if std::env::var("OPENDECK_OUT").ok().as_deref() != Some("aes67") { return None; }
+    let d = audio_aes67::parse_dest(&std::env::var("OPENDECK_AES67_DEST").ok()?).ok()?;
+    (!d.ip().is_multicast()).then(|| *d.ip())
+}
+#[cfg(target_arch = "wasm32")]
+fn aes67_mixer_host() -> Option<std::net::Ipv4Addr> { None }
+
+/// Where `forward = ["auto"]` sends: every other OpenDeck heard on Link and
+/// the AES67 mixer, each at the hub port.
+fn auto_forward_targets(peers: &[(u8, std::net::Ipv4Addr)], me: u8, mixer: Option<std::net::Ipv4Addr>) -> Vec<std::net::SocketAddr> {
+    let port = opendeck_midihub::DEFAULT_PORT;
+    let mut v: Vec<std::net::SocketAddr> = peers.iter().filter(|(p, _)| *p != me).map(|(_, ip)| (*ip, port).into()).collect();
+    if let Some(m) = mixer { v.push((m, port).into()); }
+    v.sort(); v.dedup();
+    v
+}
+
 fn surfaces_enabled(v: Option<&str>) -> bool {
     !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
 }
@@ -7035,6 +7067,24 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
         if cfg.layer.is_some_and(|l| l > 0) {
             for s in &mut file.surface { if let Some(m) = &mut s.midi { m.forward.clear(); } }
         }
+        // One deck on its own with a two-deck controller (`decks = 2`), no
+        // side given: the side follows the Link player number, odd = left,
+        // even = right.  Two units with the same controllers.toml then split
+        // one controller between them with nothing set but their players.
+        let mut deck = deck;
+        if cfg.layer.is_none() && !deck_side_given() && file.surface.iter().any(|s| s.decks.unwrap_or(1) >= 2) {
+            deck = side_for_player(link.player());
+            log::info!("controller: deck {deck:?} (player {} on a two-deck controller)", link.player());
+        }
+        // `forward = ["auto"]`: keep the targets current from Link.
+        if file.surface.iter().any(|s| s.midi.as_ref().is_some_and(|m| m.forward.iter().any(|a| a.trim().eq_ignore_ascii_case(surface::midi::AUTO)))) {
+            let link = Arc::clone(&link);
+            let mixer = aes67_mixer_host();
+            let _ = std::thread::Builder::new().name("surface-fwd-auto".into()).spawn(move || loop {
+                surface::midi::set_auto_targets(auto_forward_targets(&link.opendeck_peers(), link.player(), mixer));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            });
+        }
         surface::start(file, deck, event_tx, Arc::clone(&indicators));
     } else {
         log::info!("controllers: none (OPENDECK_SURFACES=off: the host owns them)");
@@ -7379,6 +7429,21 @@ mod dual_deck_tests {
     /// controls (tagged deck = "A", so they come as Event::Mine) stay on
     /// layer A even with B on the screen; an untagged control still goes to
     /// the layer in front.
+    #[test]
+    /// Two lone decks sharing one two-deck controller: odd players take the
+    /// left half, even the right; `auto` forwards to every other OpenDeck
+    /// and the AES67 mixer, never to itself.
+    fn two_lone_decks_split_a_two_deck_controller_by_player() {
+        use surface::config::Deck;
+        assert_eq!((side_for_player(1), side_for_player(2), side_for_player(3)), (Deck::A, Deck::B, Deck::A));
+        let r36a: std::net::Ipv4Addr = "192.168.1.62".parse().unwrap();
+        let r36b: std::net::Ipv4Addr = "192.168.1.70".parse().unwrap();
+        let brick: std::net::Ipv4Addr = "192.168.1.61".parse().unwrap();
+        let t = auto_forward_targets(&[(1, r36a), (2, r36b)], 1, Some(brick));
+        assert_eq!(t, vec![(brick, 7000).into(), (r36b, 7000).into()]);
+        assert_eq!(auto_forward_targets(&[(1, r36a)], 1, None), Vec::<std::net::SocketAddr>::new(), "alone: nobody");
+    }
+
     #[test]
     fn a_two_deck_controllers_left_half_stays_on_deck_a() {
         let (tx, rx) = mpsc::channel();

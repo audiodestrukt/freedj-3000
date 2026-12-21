@@ -338,6 +338,40 @@ like the real one; `--name` something else and only the hub will.
 `tools/dj2go-hub-test.sh` runs the whole loop on one machine (emulator →
 hub → two real decks → lamps back) and prints PASS or FAIL.
 
+### A deck as the hub: `forward`, and the Traktor Kontrol S2 MK2
+
+A deck can be the hub itself: whatever a surface gets, it plays its own
+half and copies on (`[surface.midi] forward`), with the lamps coming back
+the same way. This is how the S2 MK2 runs, read as HID (`hid = "s2"`,
+Linux; it is not a class MIDI device) and translated to MIDI by the `s2`
+preset: left half deck A, right half deck B, the mixer half (crossfader,
+channel volumes and EQ, cue mix) for the Overdeck mixer.
+
+```toml
+[[surface]]
+name = "s2"
+like = "s2"
+decks = 2               # two decks share this controller: the browse knob
+                        # picks which one browses (turn), push opens it
+[surface.midi]
+hid = "s2"
+forward = ["auto"]      # or addresses: ["192.168.1.61:7000", ...]
+```
+
+`forward = ["auto"]` needs no addresses: it sends to every other OpenDeck
+heard on Pro DJ Link and to the mixer the deck's audio goes to
+(`OPENDECK_OUT=aes67` with a unicast `OPENDECK_AES67_DEST`), each on port
+7000, and follows them as they come and go.
+
+A deck on its own with a two-deck surface (`decks = 2`) and no `--deck` /
+`OPENDECK_DECK` takes its half from its Link player number: odd players
+the left half, even the right. So two R36s, players 1 and 2, can carry the
+same file, `deploy/r36/controllers-s2-pair.toml`: the S2 surface above plus
+an `s2-net` one (`like = "s2"`, `udp = "0.0.0.0:7000"`) for when the S2 is
+on the other unit. Whichever has it plugged in (through a powered hub, with
+the Ethernet adapter: the R36 has one USB port) drives both decks and the
+mixer.
+
 ---
 
 ## Bus budget and what the PCF8574 is good for

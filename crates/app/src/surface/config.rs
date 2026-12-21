@@ -497,6 +497,12 @@ impl SurfaceFile {
     /// like the preset it replaces (`name = "s2"`, `like = "s2"`), to change
     /// its transport and keep its controls.
     pub fn resolve_like_with(&mut self, presets: &SurfaceFile) {
+        // A few passes, so a surface like one that is itself `like` a preset
+        // (s2-net like s2 like the s2 preset) gets the controls too.
+        for _ in 0..4 { self.resolve_like_once(presets); }
+    }
+
+    fn resolve_like_once(&mut self, presets: &SurfaceFile) {
         let all = self.surface.clone();
         for s in &mut self.surface {
             let Some(base) = s.like.as_deref() else { continue };
