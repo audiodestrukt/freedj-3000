@@ -1413,6 +1413,16 @@ impl StatusRx {
         if let Ok(mut m) = link.peer_status.lock() { m.insert(st.player, st); }
         if let Ok(mut m) = link.peer_heard.lock() { m.entry(st.player).or_default().status_at = Some(Instant::now()); }
         if st.player == link.player() { return out; }
+        // Where it is, from its status too: a network that loses the
+        // players' broadcasts on the way here (a mesh node, an access point
+        // dropping them) still carries the status they unicast to us, and
+        // without an address nothing loads from the player.
+        if let (SocketAddr::V4(f), Ok(mut peers)) = (addr, link.peers.lock()) {
+            if !peers.contains_key(&st.player) {
+                peers.insert(st.player, *f.ip());
+                log::info!("ProDJ Link: player {} at {} (from its status: no keep-alive heard)", st.player, f.ip());
+            }
+        }
 
         let changed = last.get(&st.player).map_or(true, |p| {
             p.play != st.play || p.master != st.master || p.sync != st.sync
@@ -2956,6 +2966,20 @@ mod listener_tests {
     fn bpm_of(a: &AtomicU32) -> f32 { f32::from_bits(a.load(Ordering::Relaxed)) }
 
     // ── Status (50002) ─────────────────────────────────────────────────────
+
+    /// A player whose keep-alives never come (a network dropping its
+    /// broadcasts) but whose status does is found where the status came from.
+    #[test]
+    fn a_player_heard_only_by_its_status_is_found_at_its_address() {
+        let link = LinkState::new(ME);
+        let mut rx = status_rx(&link);
+        rx.on_packet(&status(2, fields(true, 128.0, 1.0, None, 5)), from(CDJ, PORT_STATUS));
+        assert_eq!(link.peer_ip(2), Some(CDJ));
+        // A keep-alive's address, once known, isn't overridden.
+        link.peers.lock().unwrap().insert(3, Ipv4Addr::new(10, 0, 0, 3));
+        rx.on_packet(&status(3, fields(false, 128.0, 1.0, None, 5)), from(CDJ, PORT_STATUS));
+        assert_eq!(link.peer_ip(3), Some(Ipv4Addr::new(10, 0, 0, 3)));
+    }
 
     #[test]
     fn a_peer_claiming_master_is_tracked_with_its_pitched_tempo() {

@@ -44,6 +44,10 @@ impl FrameHost {
         })
     }
 
+    /// FOLLOW: tell the host how this deck's player is (the display
+    /// contract's followed word).
+    pub fn set_followed(&self, f: overdeck_display::Followed) { self.screen.borrow().set_followed(f); }
+
     /// Whether the host's screen is showing this deck (its watch count
     /// moved lately, or it never counts): worth drawing.  A deck it isn't
     /// showing (another deck in view, the mixer, a player not on the

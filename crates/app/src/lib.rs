@@ -394,6 +394,11 @@ fn record_load(history: &mut Vec<Load>, loaded: &mut Option<Load>, load: Load) {
     history.truncate(HISTORY_MAX);
 }
 
+
+/// FOLLOW: the followed player is on the network while its status keeps
+/// coming (a player sends one about five times a second).
+const FOLLOW_PRESENT: Duration = Duration::from_secs(2);
+
 #[cfg(test)]
 mod track_ref_tests {
     use super::{track_ref, Load};
@@ -871,6 +876,8 @@ struct DeckApp {
     /// FOLLOW: the load of `follow_on` failed (the player's NFS or database
     /// did not answer); try it again at this time.
     follow_retry:      Option<Instant>,
+    /// The track whose source player's address isn't known yet (said once).
+    follow_no_addr:    Option<opendeck_link::prodj::TrackRef>,
     /// The loaded track came without audio (`Prep::waveform_only`): its
     /// length is known, its samples never arrive, and that's not a failure.
     audio_less:        bool,
@@ -1397,7 +1404,7 @@ impl DeckApp {
             indicators,
             fetch_rx: None,
             link_ports: LinkPorts::default(),
-            follow: None, follow_on: None, follow_retry: None, audio_less: false,
+            follow: None, follow_on: None, follow_retry: None, follow_no_addr: None, audio_less: false,
             follow_clock: Default::default(), follow_smooth: Default::default(),
             follow_grid: Default::default(), follow_seen: None,
             stems_rx: None,
@@ -3784,6 +3791,14 @@ impl DeckApp {
         let Some(p) = self.follow else { return };
         let st = self.link.peer_status.lock().ok().and_then(|m| m.get(&p).copied());
         self.follow_seen = st;
+        // Tell the host how the player is: its status comes straight to
+        // this deck (unicast, which Wi-Fi retries), while the host hears
+        // only broadcasts, which Wi-Fi drops for seconds at a time.
+        if let Some(Host::Frames(f)) = &self.host {
+            let heard = self.link.peer_heard.lock().ok().and_then(|m| m.get(&p).and_then(|h| h.status_at));
+            let present = heard.is_some_and(|t| t.elapsed() < FOLLOW_PRESENT);
+            f.set_followed(overdeck_display::Followed { present, playing: present && st.is_some_and(|s| s.playing) });
+        }
         let Some(st) = st else { return };
         if self.follow_retry.is_some_and(|t| Instant::now() >= t) && self.fetch_rx.is_none() {
             self.follow_retry = None;
@@ -3792,7 +3807,15 @@ impl DeckApp {
         }
         if !st.track_loaded || st.track.id == 0 || self.follow_on == Some(st.track) || self.fetch_rx.is_some() { return; }
         let src = if st.track.player == 0 { p } else { st.track.player };
-        let Some(ip) = self.link.peers.lock().ok().and_then(|m| m.get(&src).copied()) else { return };
+        let Some(ip) = self.link.peers.lock().ok().and_then(|m| m.get(&src).copied()) else {
+            // Its media is on a player we have heard neither a keep-alive nor
+            // a status from (a network dropping its broadcasts): say so once.
+            if self.follow_no_addr != Some(st.track) {
+                self.follow_no_addr = Some(st.track);
+                log::warn!("follow: player {p} loaded track {} from player {src}, whose address isn't known (no keep-alive or status from it yet): waiting", st.track.id);
+            }
+            return;
+        };
         let rekordbox = st.track.slot == 4
             || self.link.peer_names.lock().ok().and_then(|m| m.get(&src).cloned()).is_some_and(|n| n.to_lowercase().contains("rekordbox"));
         self.follow_on = Some(st.track);
@@ -9482,6 +9505,39 @@ mod link_load_tests {
         d.send(C::PlayPause);
         d.run(0.3);
         assert!(d.at() > cue + 0.1, "it plays: {cue:.2}s → {:.2}s", d.at());
+    }
+
+    /// FOLLOW: the deck tells the host how its player is, from the status
+    /// the player sends it: the host hears only broadcasts, which Wi-Fi
+    /// loses, and goes by this while the deck keeps saying it.
+    #[test]
+    fn a_follow_deck_tells_the_host_its_player_is_there_and_playing() {
+        use opendeck_link::prodj::{PlayState, Status, TrackRef};
+        use overdeck_display::{Followed, Screen};
+        let path = std::env::temp_dir().join(format!("follow-said-{}.screen", std::process::id()));
+        let mut host = Screen::create(&path, 64, 48).unwrap();
+        let mut d = deck(2.0);
+        d.host = Some(Host::Frames(framehost::FrameHost::open(&path, 640).unwrap()));
+        d.follow = Some(2);
+        let st = Status {
+            player: 2, track: TrackRef { player: 2, slot: 3, kind: 1, id: 0 }, play: PlayState::Playing,
+            playing: true, master: true, sync: false, on_air: true, pitch: 1.0, bpm: Some(125.0),
+            beat: Some(1), beat_in_bar: Some(1), handoff_to: None, track_loaded: false,
+            firmware: [0; 4], counter: 0, sync_counter: 0, active_loop: None,
+        };
+        d.tick();
+        assert_eq!(host.followed(), Some(Followed { present: false, playing: false }), "no status yet");
+        d.link.peer_status.lock().unwrap().insert(2, st);
+        d.link.peer_heard.lock().unwrap().entry(2).or_default().status_at = Some(Instant::now());
+        d.tick();
+        assert_eq!(host.followed(), Some(Followed { present: true, playing: true }));
+        d.link.peer_status.lock().unwrap().insert(2, Status { playing: false, play: PlayState::Paused, ..st });
+        d.tick();
+        assert_eq!(host.followed(), Some(Followed { present: true, playing: false }), "paused");
+        d.link.peer_heard.lock().unwrap().entry(2).or_default().status_at = Some(Instant::now() - FOLLOW_PRESENT);
+        d.tick();
+        assert_eq!(host.followed(), Some(Followed { present: false, playing: false }), "its status stopped coming");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// FOLLOW: a deck mirroring player 2 (an XDJ: beats and status, no
