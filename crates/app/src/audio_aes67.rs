@@ -121,11 +121,20 @@ pub fn from_env(layer: Option<u8>) -> Option<Result<Box<dyn AudioOut>>> {
 
 /// Layer `layer`'s stream: its group (the last number + the layer) and its
 /// name (the letter after it).  A deck on its own keeps both as given.
+/// Sent to one host instead of a group (`OPENDECK_AES67_DEST=<mixer>:5004`),
+/// the layers keep the host and step the port by 2: 5004, 5006, ... where
+/// Overdeck's `net_input` listens for players 1, 2, ...  (The last number + 1
+/// would be another machine: a TrimUI mixing an R36's two decks got deck A
+/// only, deck B's stream going to the address after it.)
 pub fn for_layer(dest: SocketAddrV4, name: &str, layer: Option<u8>) -> (SocketAddrV4, String) {
     let Some(i) = layer else { return (dest, name.to_string()) };
+    let named = format!("{name} {}", (b'A' + i) as char);
+    if !dest.ip().is_multicast() {
+        return (SocketAddrV4::new(*dest.ip(), dest.port().wrapping_add(2 * u16::from(i))), named);
+    }
     let o = dest.ip().octets();
     let ip = Ipv4Addr::new(o[0], o[1], o[2], o[3].wrapping_add(i));
-    (SocketAddrV4::new(ip, dest.port()), format!("{name} {}", (b'A' + i) as char))
+    (SocketAddrV4::new(ip, dest.port()), named)
 }
 
 fn build_from_env(layer: Option<u8>) -> Result<Aes67Out> {
@@ -203,20 +212,28 @@ mod tests {
     fn each_layer_gets_its_own_group_and_name() {
         let d = parse_dest("239.69.68.63").unwrap();
         assert_eq!(for_layer(d, "OpenDeck pi", None), (d, "OpenDeck pi".to_string()));
+        // To one host (a TrimUI's Overdeck): the next port pair, same host.
+        let u = parse_dest("192.168.68.61:5004").unwrap();
+        assert_eq!(for_layer(u, "R36", Some(0)).0.to_string(), "192.168.68.61:5004");
+        assert_eq!(for_layer(u, "R36", Some(1)).0.to_string(), "192.168.68.61:5006");
         let (g, n) = for_layer(d, "OpenDeck pi", Some(0));
         assert_eq!((g.to_string(), n.as_str()), ("239.69.68.63:5004".into(), "OpenDeck pi A"));
         let (g, n) = for_layer(d, "OpenDeck pi", Some(3));
         assert_eq!((g.to_string(), n.as_str()), ("239.69.68.66:5004".into(), "OpenDeck pi D"));
     }
 
-    /// Four layers, four streams: each layer's audio reaches its own
-    /// receiver (layer i at the base address + i), and only its own.
+    /// Four layers to one host, four streams: each layer's audio reaches
+    /// its own receiver (layer i at the base port + 2i, where Overdeck
+    /// listens for player i + 1), and only its own.
     #[test]
     fn four_layers_send_four_streams() {
-        let first = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        let mut rxs = vec![first];
-        for i in 2..=4u8 { rxs.push(UdpSocket::bind((Ipv4Addr::new(127, 0, 0, i), port)).unwrap()); }
+        let (port, rxs) = (0..50).find_map(|_| {
+            let first = UdpSocket::bind("127.0.0.1:0").ok()?;
+            let port = first.local_addr().ok()?.port();
+            let mut rxs = vec![first];
+            for i in 1..4u16 { rxs.push(UdpSocket::bind(("127.0.0.1", port.checked_add(2 * i)?)).ok()?); }
+            Some((port, rxs))
+        }).expect("four free ports two apart");
         let sap = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sap_at = match sap.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!() };
         let base = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
