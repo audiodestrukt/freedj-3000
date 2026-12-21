@@ -6874,11 +6874,24 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
             log::info!("plugin host output at {} Hz", h.sample_rate);
             Box::new(audio_out::HostOut { sample_rate: h.sample_rate, slot: Arc::clone(&h.output) })
         }
-        (None, None) => match network_output(cfg.layer) {
-            Some(o) => o?,
-            None => audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device),
-                                       cfg.audio_channels.or_else(|| if cfg.layer.unwrap_or(0) == 0 { audio_cpal::wanted_pair() } else { None }))?,
-        },
+        (None, None) => {
+            let local = || audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device),
+                                              cfg.audio_channels.or_else(|| if cfg.layer.unwrap_or(0) == 0 { audio_cpal::wanted_pair() } else { None }));
+            // OPENDECK_OUT=aes67 with no network yet (a handheld whose USB
+            // Ethernet comes up after the deck starts): wait a little for it,
+            // then play on the device's own output rather than not start.
+            // An R36 with its adapter on a hub just plugged in quit at launch
+            // with "no network interface to send on", every renderer in turn.
+            let mut net = network_output(cfg.layer);
+            for _ in 0..15 {
+                match &net { Some(Err(_)) => { std::thread::sleep(Duration::from_secs(1)); net = network_output(cfg.layer); } _ => break }
+            }
+            match net {
+                Some(Ok(o)) => o,
+                Some(Err(e)) => { log::error!("{e:#}: playing on this device's own output instead"); local()? }
+                None => local()?,
+            }
+        }
     };
     if track.is_none() { log::info!("no track given — booting to an empty deck (browse + LOAD to play)"); }
     let audio = AudioHandle::open(out, track.as_deref())?;
