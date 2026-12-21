@@ -556,7 +556,12 @@ pub struct Browser {
     names:     Vec<String>,
     /// The last position in each local source (the home folder, each
     /// stick), by the source's root: opening the source again returns there.
+    /// Keyed by `source_key`: a stick by its mount, every other folder by
+    /// the home folder (the local source, however far BACK climbed).
     positions: std::collections::HashMap<PathBuf, BrowsePos>,
+    /// Where the positions are kept across launches (`browse.json`); none
+    /// in tests unless one sets it.
+    positions_path: Option<PathBuf>,
     /// The source browsed last: the USB / BROWSE key goes back to it rather
     /// than to whatever stick was mounted most recently.
     last_root: Option<PathBuf>,
@@ -646,6 +651,7 @@ impl Browser {
             fs_index: Default::default(),
             names: Vec::new(),
             positions: Default::default(),
+            positions_path: (!cfg!(test)).then(Self::positions_file),
             last_root: None,
             saved_folder: None,
             playlist_only: false,
@@ -1791,13 +1797,13 @@ impl Browser {
     /// CDJ's SOURCE screen does). Returns false when there is no such row or
     /// a LINK source would not connect.
     pub fn open_source(&mut self, i: usize) -> bool {
+        self.remember();                  // before waking: idle notes nothing
         self.idle = false;
         self.cat_focus = false;
         self.playlist_only = false;
         let rows = self.sources();
         let Some(row) = rows.get(i) else { return false };
         if row.kind == SourceKind::Usb && row.path.is_none() { media::request_access(); return false; }
-        self.remember();
         if let Some(root) = row.path.clone().filter(|_| row.kind != SourceKind::Link) {
             if let Some(pos) = self.positions.get(&root).cloned() {
                 if self.restore(&pos) { return true; }
@@ -1906,9 +1912,9 @@ impl Browser {
     /// The LINK source key: jump to the list of linked players (from wherever
     /// the browser is).
     pub fn go_link(&mut self) {
+        self.remember();
         self.idle = false;
         self.playlist_only = false;
-        self.remember();
         self.stack.truncate(1);
         self.stack.push(Loc::Link);
         self.selected = 0;
@@ -1930,11 +1936,11 @@ impl Browser {
     /// is mounted (on its rekordbox categories when it has an export), else
     /// the local root folder.
     pub fn go_root(&mut self) {
-        self.idle = false;
-        self.playlist_only = false;
         // Back to the source browsed last, where it was left, while it is
         // still there: a stick mounted since does not take the key over.
         self.remember();
+        self.idle = false;
+        self.playlist_only = false;
         if let Some(pos) = self.last_root.as_ref().and_then(|r| self.positions.get(r)).cloned() {
             if self.restore(&pos) { return; }
         }
@@ -2018,12 +2024,13 @@ impl Browser {
     pub fn save_positions(&mut self) {
         self.remember();
         self.saved_folder = self.position().map(|p| (p.root, p.names));
-        if cfg!(test) { return; }
+        let Some(file) = self.positions_path.clone() else { return };
         let mut all: Vec<BrowsePos> = Vec::new();
         if let Some(p) = self.last_root.as_ref().and_then(|r| self.positions.get(r)) { all.push(p.clone()); }
-        all.extend(self.positions.values().filter(|p| Some(&p.root) != self.last_root.as_ref()).cloned());
+        let first = all.first().map(|p| self.source_key(&p.root));
+        all.extend(self.positions.iter().filter(|(k, _)| Some(*k) != first.as_ref()).map(|(_, p)| p.clone()));
         match serde_json::to_vec_pretty(&all) {
-            Ok(b) => if let Err(e) = std::fs::write(Self::positions_file(), b) { log::warn!("browse positions: {e}"); },
+            Ok(b) => if let Err(e) = std::fs::write(&file, b) { log::warn!("browse positions: {e}"); },
             Err(e) => log::warn!("browse positions: {e}"),
         }
     }
@@ -2032,14 +2039,17 @@ impl Browser {
     /// when that source is still there (a stick that is not inserted is
     /// skipped; its position waits for it).
     pub fn load_positions(&mut self) {
-        if cfg!(test) { return; }
-        let Ok(b) = std::fs::read(Self::positions_file()) else { return };
+        let Some(file) = self.positions_path.clone() else { return };
+        let Ok(b) = std::fs::read(&file) else { return };
         let Ok(all) = serde_json::from_slice::<Vec<BrowsePos>>(&b) else { return };
-        for p in &all { self.positions.insert(p.root.clone(), p.clone()); }
-        if let Some(last) = all.first() {
-            if self.restore(last) { log::info!("browse: back at {} / {}", last.root.display(), last.names.join(" / ")); }
-        }
-        self.saved_folder = self.position().map(|p| (p.root, p.names));
+        for p in all.iter().rev() { self.positions.insert(self.source_key(&p.root), p.clone()); }
+        let Some(last) = all.first() else { return };
+        self.last_root = Some(self.source_key(&last.root));
+        // Idle (nothing listed until a source is picked, as at launch), the
+        // walk down by names would find no rows and stop at the top; SOURCE
+        // or BROWSE replays it from `positions` once there is a list.
+        if !self.idle && self.restore(last) { log::info!("browse: back at {} / {}", last.root.display(), last.names.join(" / ")); }
+        self.saved_folder = Some((last.root.clone(), last.names.clone()));
     }
 
     /// Once a frame: save the positions when the browser has moved to
@@ -2081,10 +2091,20 @@ impl Browser {
 
     /// Note where the browser is, for its source (see `positions`).
     pub fn remember(&mut self) {
+        // Idle, the browser shows nothing and its place is not the user's:
+        // noting it would put the saved place's source back at its top.
+        if self.idle { return; }
         if let Some(p) = self.position() {
-            self.last_root = Some(p.root.clone());
-            self.positions.insert(p.root.clone(), p);
+            let key = self.source_key(&p.root);
+            self.last_root = Some(key.clone());
+            self.positions.insert(key, p);
         }
+    }
+
+    /// The source a position's root belongs to: a stick is its own; any
+    /// other folder is the local source (home), wherever BACK took it.
+    fn source_key(&self, root: &Path) -> PathBuf {
+        if self.media.iter().any(|m| m.path == root) { root.to_path_buf() } else { self.home.clone() }
     }
 
     /// Go to a saved position: its source's root, then the same rows by
@@ -2093,9 +2113,16 @@ impl Browser {
     pub fn restore(&mut self, pos: &BrowsePos) -> bool {
         if !pos.root.is_dir() { return false; }
         let is_mount = self.media.iter().any(|m| m.path == pos.root && m.access == Access::Ready);
-        if pos.root != self.home && !is_mount && !pos.root.starts_with(&self.home) { return false; }
-        self.stack = vec![Loc::Fs(self.home.clone())];
-        if pos.root != self.home { self.stack.push(Loc::Fs(pos.root.clone())); }
+        if !is_mount && self.media.iter().any(|m| m.path == pos.root) { return false; }   // a stick not readable yet
+        // Under a floor (the phones' app folder) nothing outside it; else a
+        // folder BACK climbed to above home comes back as it was left.
+        if let Some(floor) = &self.floor { if !is_mount && !pos.root.starts_with(floor) { return false; } }
+        if is_mount || pos.root.starts_with(&self.home) {
+            self.stack = vec![Loc::Fs(self.home.clone())];
+            if pos.root != self.home { self.stack.push(Loc::Fs(pos.root.clone())); }
+        } else {
+            self.stack = vec![Loc::Fs(pos.root.clone())];
+        }
         self.names.clear();
         self.selected = 0;
         self.rebuild();
@@ -2120,7 +2147,7 @@ impl Browser {
             if !matches!(self.enter(), Enter::Folder) { break; }
         }
         self.select_named(&pos.selected);
-        self.last_root = Some(pos.root.clone());
+        self.last_root = Some(self.source_key(&pos.root));
         true
     }
 
@@ -2761,6 +2788,72 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&stick).unwrap();
         assert!(fresh.force_media_rescan());
         assert!(!fresh.restore(&pos));
+        std::env::remove_var("OPENDECK_MEDIA_DIRS");
+    }
+
+    /// A tester: BROWSE didn't come back to the last folder after a restart.
+    /// Music kept outside the start folder (~/Music) is reached by BACK
+    /// above it; that place was saved, but under the folder BACK climbed
+    /// to, and a restart only took back folders under the start folder, so
+    /// SOURCE and BROWSE opened the start folder again.  Through the real
+    /// positions file, as two launches do.
+    #[test]
+    fn the_last_folder_comes_back_after_a_restart_even_above_the_start_folder() {
+        let _env = MEDIA_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = crate::media::tests::tempfile_like::Dir::new("browser-restart-nomedia");
+        std::env::set_var("OPENDECK_MEDIA_DIRS", empty.path());
+        let top = crate::media::tests::tempfile_like::Dir::new("browser-restart");
+        let home = top.path().join("Music");
+        for d in ["Music/Inbox", "DJ/Saturday"] {
+            std::fs::create_dir_all(top.path().join(d)).unwrap();
+            for f in ["a.mp3", "b.mp3"] { std::fs::write(top.path().join(d).join(f), b"").unwrap(); }
+        }
+        let file = top.path().join("browse.json");
+        let launch = || {
+            let mut b = Browser::new(&home, crate::prodj::LinkState::new(1));
+            b.positions_path = Some(file.clone());
+            b.idle = true;                       // as a launch: nothing listed until a source is picked
+            b.load_positions();
+            b
+        };
+        let into = |b: &mut Browser, name: &str| { b.select_named(name); assert!(matches!(b.enter(), Enter::Folder), "into {name}"); };
+
+        // First run: SOURCE → the local library, BACK above Music, into DJ / Saturday, highlight b.mp3.
+        let mut b = launch();
+        assert!(b.open_source(0));
+        b.back();
+        into(&mut b, "DJ");
+        into(&mut b, "Saturday");
+        b.select_named("b.mp3");
+        assert!(b.save_if_moved());
+        b.save_positions();                      // as a LOAD or quit does: the highlight too
+        drop(b);
+
+        // Next launch: SOURCE → local opens there, on the same row.
+        let mut b = launch();
+        assert!(b.open_source(0));
+        assert_eq!(b.title(), "Saturday");
+        assert_eq!(b.selected_entry().map(|e| e.name.as_str()), Some("b.mp3"));
+        b.back();
+        assert!(b.entries().iter().any(|e| e.name == "Saturday"), "BACK goes on up from there");
+
+        // The USB / BROWSE key as well.
+        let mut b = launch();
+        b.go_root();
+        assert_eq!(b.title(), "Saturday");
+
+        // And inside the start folder, as before (from Saturday: up twice).
+        let mut b = launch();
+        assert!(b.open_source(0));
+        b.back();
+        b.back();
+        into(&mut b, "Music");
+        into(&mut b, "Inbox");
+        assert!(b.save_if_moved());
+        drop(b);
+        let mut b = launch();
+        assert!(b.open_source(0));
+        assert_eq!(b.title(), "Inbox");
         std::env::remove_var("OPENDECK_MEDIA_DIRS");
     }
 

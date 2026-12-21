@@ -590,7 +590,7 @@ pub fn run(file: Option<&Path>, deck: Option<Deck>) -> Result<()> {
     let existing = if existing_text.trim().is_empty() { SurfaceFile::default() } else {
         SurfaceFile::parse(&existing_text).with_context(|| format!("{} does not parse; fix it first", path.display()))?
     };
-    let default_name = existing.surface.iter().find(|s| s.midi.as_ref().is_some_and(|m| port_name.contains(&m.port))).map(|s| s.name.clone())
+    let default_name = existing.surface.iter().find(|s| s.midi.as_ref().is_some_and(|m| !m.port.is_empty() && port_name.contains(&m.port))).map(|s| s.name.clone())
         .unwrap_or_else(|| surface_name(&port_name));
     let a = prompt(&format!("Name for this controller [{default_name}]: "))?;
     let name = if a.is_empty() { default_name } else { a };

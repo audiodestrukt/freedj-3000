@@ -24,6 +24,7 @@ members = [
     "crates/plugin",
     "crates/stemd",
     "crates/web",
+    "crates/midihub",
 ]
 resolver = "2"
 
@@ -47,6 +48,7 @@ opendeck-timecode    = { path = "crates/timecode" }
 opendeck-link        = { path = "crates/link" }
 opendeck-net         = { path = "crates/net" }
 opendeck-aes67       = { path = "crates/aes67" }
+opendeck-midihub     = { path = "crates/midihub", default-features = false }
 opendeck-db          = { path = "crates/db" }
 opendeck-ui          = { path = "crates/ui" }
 

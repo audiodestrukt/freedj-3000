@@ -54,6 +54,9 @@ pub enum UiEvent {
     ZoomStep(i32),
     /// Toggle the ZOOM / GRID ADJUST mode indicator.
     ZoomGridMode,
+    /// A multi-layer deck: the screen's controls to the other deck shown
+    /// (a tap on its waveform in the two-waveform view).
+    FlipOther,
     /// Phase-meter slot: 4-box beat display ↔ master alignment ticks.
     PhaseMeterView,
     /// Select the source column key: LINK or the local file/USB.
@@ -76,6 +79,9 @@ pub enum UiEvent {
     /// Open (true) or close BROWSE outright, for surfaces that report BROWSE
     /// as a level (a CDJ-3000 over lanhid) rather than a toggling key.
     ShowBrowse(bool),
+    /// A browse knob shared by several decks (`deck_pick`) now points at
+    /// this deck (true) or away from it: the screen is framed while it does.
+    BrowsePicked(bool),
     /// A CDJ-3000 panel key went down or up, by cdj3k-emu's name for it
     /// (`"PLAY"`, `"HOT_C"`, `"SEARCH_NEXT"`…).  From the deck's own sub-CPU
     /// (`surface::subucom`); `DeckApp` gives it the faceplate's behaviour.
@@ -100,8 +106,12 @@ pub enum UiEvent {
     BrowsePreview,
     /// The table's text-size key.
     BrowseFont,
-    /// MENU: a row was tapped — select it and step its value.
-    MenuTap(usize),
+    /// MENU: a row was tapped — select it and step its value this way
+    /// (`Settings::tap_dir`: OUTPUT LATENCY's left half steps down).
+    MenuTap(usize, i32),
+    /// MENU: step the highlighted setting back (-1) or on (+1): the D-pad's
+    /// and the arrow keys' left / right.
+    MenuStep(i32),
     /// GRID ADJUST touch keys (shown in place of the Bars readouts while the
     /// "– GRID" half of the ZOOM pill is selected).
     GridAdjust(GridAdjust),

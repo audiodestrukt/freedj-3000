@@ -53,6 +53,21 @@ jobs:
       - name: Check the clock
         run: tools/ci/check-clock.sh
 
+      # The TrimUI launcher, run with a stand-in deck and iw: Wi-Fi power
+      # save off and no sleep while the deck runs, R3 short, no fixed ring.
+      - name: Check the TrimUI launcher
+        run: tools/ci/test-trimui-launch.sh
+
+      # The handheld SYNC bench's analysis: a sawtooth, jitter and a drift
+      # each read as what they are.
+      - name: Check the remote-deck SYNC bench
+        run: python3 -m pip install --quiet numpy && python3 tools/deckbench/remote_deck.py --selftest
+
+      # Two decks recorded together, compared click by click: an offset, a
+      # run of slipped beats and which deck moved, each read as what it is.
+      - name: Check the two-deck click bench
+        run: python3 tools/deckbench/two_deck_clicks.py --selftest
+
       # A failed TestFlight upload must not hold back the release (#84).
       - name: Check the release gates
         run: tools/ci/check-release-gates.py

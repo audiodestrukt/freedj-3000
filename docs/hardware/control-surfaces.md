@@ -289,6 +289,55 @@ microcontroller board enumerating as a USB MIDI device (Pico, Teensy, Arduino
 Leonardo) — plug into the same path with no code: that is the quickest way
 to attach controls OpenDeck cannot read directly, a jog encoder above all.
 
+### One controller, several devices: opendeck-hub
+
+Two decks on two handhelds (or Pis) and a mixer on a third, all played from
+one DJ2Go: plug the controller into one machine and run the hub there.
+
+```sh
+opendeck-hub --midi DJ2Go --to 10.0.0.2 --to 10.0.0.3 --to 10.0.0.4   # port 7000 unless given
+opendeck-hub --list                                                   # the MIDI ports it can see
+```
+
+Every message the controller sends goes to each `--to` as a UDP datagram
+(`"ODMI"` + the raw MIDI, `crates/midihub`), and a keepalive goes out every
+second. On each deck, `controllers.toml`:
+
+```toml
+[[surface]]
+name = "dj2go-net"
+like = "dj2go"          # the preset's buttons, encoders, faders and LEDs
+[surface.midi]
+udp = ":7000"           # instead of port = "…"
+```
+
+and start it with `--deck A` or `--deck B` as usual: each deck keeps its own
+half of the controller and the shared keys (browse, BACK), exactly as with
+the controller plugged into it. LEDs go back to whichever hub last sent
+anything, and on to the controller; a hub that restarts gets every lamp
+again. `like` works for any surface: it fills each control list the surface
+leaves empty from the named one, so a controller you learned can go through
+the hub too.
+
+- Run the hub where the controller is plugged in. An R36S has one USB port
+  and no Wi-Fi, so it reaches the network through USB to a laptop or Pi:
+  that machine is the hub's home.
+- A deck on the hub's own machine needs no UDP surface: the controller is
+  right there, and it would otherwise hear every message twice.
+- The mixer box is Overdeck: a `[[midi]]` block with `udp = ":7000"` takes
+  the DJ2Go's channel volumes, crossfader, master, phones and PFL keys
+  (freedj-overdeck `demos/dj2go-hub-mixer.toml` has the whole rig, with
+  the decks' audio sent to it over AES67).
+
+No controller to hand? `dj2go-emu` is one in software: a virtual MIDI port
+that sends what a DJ2Go sends (`play A`, `cue-down B`, `jog A 3`,
+`pitch B 64`, `xfader 0`, `browse -1`, `raw 90 3B 7F`, one per line or
+`-c "play A; wait 500; play B"`) and prints the lamps it gets back
+(`led PLAY-A on`). Named "DJ2Go Emulator", OpenDeck's own preset finds it
+like the real one; `--name` something else and only the hub will.
+`tools/dj2go-hub-test.sh` runs the whole loop on one machine (emulator →
+hub → two real decks → lamps back) and prints PASS or FAIL.
+
 ---
 
 ## Bus budget and what the PCF8574 is good for

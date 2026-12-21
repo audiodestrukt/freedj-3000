@@ -82,7 +82,13 @@ def put(local: str, remote: str) -> str:
 
     t = threading.Thread(target=serve, daemon=True)
     t.start()
-    call(f"$(command -v bash) --norc --noprofile -c 'cat </dev/tcp/{HOST}/{PORT + 1} >\"{tmp}\"'", limit=300)
+    # R36SH_GET: the handheld's own fetch command, where there is no bash
+    # (TrimUI: R36SH_GET=/mnt/SDCARD/Roms/ports/opendeck/dial).
+    getter = os.environ.get("R36SH_GET")
+    if getter:
+        call(f"{getter} get {HOST} {PORT + 1} \"{tmp}\"", limit=300)
+    else:
+        call(f"$(command -v bash) --norc --noprofile -c 'cat </dev/tcp/{HOST}/{PORT + 1} >\"{tmp}\"'", limit=300)
     t.join(5)
     want = hashlib.md5(data).hexdigest()
     got = call(f"md5sum '{tmp}' | cut -d' ' -f1").strip()

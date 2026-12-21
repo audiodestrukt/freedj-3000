@@ -1,0 +1,37 @@
+[package]
+name        = "opendeck-midihub"
+description = "One MIDI controller, many decks: forwards a controller's MIDI over UDP and its LEDs back"
+version.workspace    = true
+edition.workspace    = true
+license.workspace    = true
+authors.workspace    = true
+repository.workspace = true
+
+[lib]
+name = "opendeck_midihub"
+
+[[bin]]
+name = "opendeck-hub"
+path = "src/main.rs"
+required-features = ["cli"]
+
+# A DJ2Go in software (virtual MIDI ports: Linux and macOS).
+[[bin]]
+name = "dj2go-emu"
+path = "src/bin/dj2go-emu.rs"
+required-features = ["cli"]
+
+# Watch a Traktor Kontrol S2 MK2 through the decoder (Linux).
+[[bin]]
+name = "s2-probe"
+path = "src/bin/s2-probe.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The hub program itself: reads the controller through midir.  The decks only
+# need the codec, so they take the crate without it.
+cli = ["dep:midir"]
+
+[dependencies]
+midir = { workspace = true, optional = true }

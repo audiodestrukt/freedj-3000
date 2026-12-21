@@ -9,6 +9,8 @@ the latency PipeWire does not report.
 **Reported by:** users, via Dan: "sync isn't working on these devices and
 timing is drifting".
 
+Part of the whole SYNC story: [sync-stability.md](sync-stability.md).
+
 ---
 
 ## Why nothing caught it

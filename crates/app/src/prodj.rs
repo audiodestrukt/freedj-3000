@@ -85,6 +85,10 @@ pub struct LinkState {
     pub master_bpm:    AtomicU32,
     /// Bumped on every beat packet from the master — the phase reference.
     pub master_beat_seq: AtomicU64,
+    /// When the master's latest beat really fell, as [`MasterBeats`] reckons
+    /// it from the earliest-arriving packets: SYNC's phase is measured at
+    /// this instant, not when the packet happened to arrive.
+    pub master_beat_at: Mutex<Option<Instant>>,
     /// When we last took master, ms since `epoch` (0 = never).
     pub master_since_ms: AtomicU64,
     /// We hold master because we were playing alone (AutoMaster), not
@@ -283,6 +287,7 @@ impl LinkState {
             master_player: AtomicU32::new(0),
             master_bpm: AtomicU32::new(0.0f32.to_bits()),
             master_beat_seq: AtomicU64::new(0),
+            master_beat_at: Mutex::new(None),
             master_since_ms: AtomicU64::new(0),
             master_by_auto: AtomicBool::new(false),
             clash_first_ms: AtomicU64::new(0),
@@ -435,11 +440,24 @@ impl PlayheadEstimate {
         }
     }
 
-    /// One tick: decoder cursor `pos` and `in_flight` (frames), the loop
-    /// `[start, end)` if one runs, `step` frames of play since the last tick.
-    /// True when the estimate went round the loop.
-    pub fn update(&mut self, pos: u64, in_flight: f64, lp: Option<(u64, u64)>, step: f64, sr: u32) -> bool {
-        self.ahead_avg += (in_flight - self.ahead_avg) * 0.005;
+    /// One tick: decoder cursor `pos` and `in_flight` (frames) as the
+    /// processor last counted it, the loop `[start, end)` if one runs,
+    /// `step` frames of play since the last tick.  True when the estimate
+    /// went round the loop.
+    ///
+    /// `drained`: of `in_flight`, what has been heard since, when the
+    /// output says when its sound is heard ([`crate::audio::InFlight`]
+    /// counts the card's share down at real time).  Then `pos − in_flight
+    /// + drained` is what is heard, to a fraction of a millisecond, and is
+    /// taken as it is.  Without it (`None`), `in_flight` steps with every
+    /// callback and is low-passed.  Low-passed with a card that reports,
+    /// the reference stood still while the output thread was late (85 ms
+    /// on the Brick), then jumped, and SYNC heard the deck slip.
+    pub fn update(&mut self, pos: u64, in_flight: f64, drained: Option<f64>, lp: Option<(u64, u64)>, step: f64, sr: u32) -> bool {
+        match drained {
+            Some(d) => self.ahead_avg = in_flight - d,
+            None => self.ahead_avg += (in_flight - self.ahead_avg) * 0.005,
+        }
         let lp = lp.filter(|(a, b)| b > a);
         let mut reference = pos as f64 - self.ahead_avg;
         if let Some((a, b)) = lp {
@@ -495,8 +513,8 @@ impl BeatClock {
     /// `rate` frames a second.  Returns the seconds to the next beat line
     /// (the caller spins to it when it is under 1.5 ms, then passes the
     /// frames it moved to [`finish`](Self::finish)).
-    pub fn tick(&mut self, grid: &BeatGrid, sr: u32, pos: u64, in_flight: f64, lp: Option<(u64, u64)>, step: f64, rate: f64) -> f64 {
-        self.wrapped = self.est.update(pos, in_flight, lp, step, sr);
+    pub fn tick(&mut self, grid: &BeatGrid, sr: u32, pos: u64, in_flight: f64, drained: Option<f64>, lp: Option<(u64, u64)>, step: f64, rate: f64) -> f64 {
+        self.wrapped = self.est.update(pos, in_flight, drained, lp, step, sr);
         let at = self.est.frames.max(0.0) as u64;
         let period = grid.samples_per_beat_at(at, sr);
         let beat_f = grid.beat_at_sample(at, sr);
@@ -535,7 +553,7 @@ pub struct SenderState {
     /// can enable sending (you can't lead without sending). Off = pure follower.
     pub send_full:   Arc<AtomicBool>,
     pub position:    Arc<AtomicU64>,   // decoder cursor, interleaved samples
-    pub in_flight:   Arc<AtomicU64>,   // samples decoded but not yet audible
+    pub in_flight:   Arc<crate::audio::InFlight>,   // samples decoded but not yet audible
     /// The deck reads backwards (reverse play): what is heard lies after
     /// the cursor, and no beats go out (see the sender loop).
     pub reverse:     Arc<AtomicBool>,
@@ -645,16 +663,99 @@ impl PeerPhase {
     }
 }
 
+/// Where the master's beats really fall, from when its packets arrive.
+///
+/// A packet is never early, only late: by the network's delay, by jitter,
+/// and on Wi-Fi by up to a beacon interval (~102 ms) while the radio dozes
+/// and the access point holds broadcasts for the next beacon.  Phase-locking
+/// to every arrival put a synced deck a mean ~75 ms late and wobbling ±10 ms
+/// (tools/deckbench/drift.py `wifi`).  Each arrival says "the beat fell at
+/// or before this"; over the last [`MasterBeats::WINDOW`] beats, the
+/// earliest of those, carried forward to the latest beat, is the best
+/// estimate of when it fell.  A wired link changes nothing (every packet is
+/// about as early as any other).
+///
+/// Carried forward through the tempo of every beat in between, not one
+/// fixed tempo: a master whose tempo moves (a pitch ride, a DVS record, a
+/// fader that never sits still) keeps its window.  Starting over on every
+/// 0.05 % change, as this once did, threw a moving master's window away on
+/// nearly every beat, and the deck went back to chasing raw arrivals.
+#[derive(Default)]
+pub struct MasterBeats {
+    /// (arrival, the beat's place on the master's own timeline in seconds:
+    /// the sum of the beat lengths since the window began).
+    seen: std::collections::VecDeque<(Instant, f64)>,
+    period_s: f64,
+}
+
+impl MasterBeats {
+    /// 64 beats: ~30 s at 126 BPM.  Jitter and the beacon wait add up, and
+    /// a packet early on both is rare: 16 beats left the estimate 41 ms
+    /// late, 64 left 34 (the unit test's Wi-Fi model, whose own floor is
+    /// 20).  Tempo drift between two clocks (tens of ppm) moves it ~1.5 ms
+    /// across the window.
+    pub const WINDOW: usize = 64;
+    /// A tempo step bigger than this between two beats is a new track or a
+    /// reset, not a ride: start over.
+    pub const JUMP: f64 = 0.04;
+
+    /// A master beat arrived `at`, at `bpm`: when it fell (never after `at`).
+    pub fn on_beat(&mut self, at: Instant, bpm: f32) -> Instant {
+        if !(bpm > 20.0 && bpm < 400.0) { self.seen.clear(); return at; }
+        let period = 60.0 / bpm as f64;
+        if self.period_s > 0.0 && (period - self.period_s).abs() > self.period_s * Self::JUMP { self.seen.clear(); }
+        // A beat in between ran at somewhere between the two tempos.
+        let step = if self.seen.is_empty() { period } else { 0.5 * (period + self.period_s) };
+        self.period_s = period;
+        let place = match self.seen.back() {
+            None => 0.0,
+            Some(&(t, p)) => {
+                let beats = at.saturating_duration_since(t).as_secs_f64() / step;
+                // Lost packets skip beats; more than a few seconds of
+                // silence (or a jump) starts over.
+                if beats > 8.0 || beats < 0.5 { self.seen.clear(); 0.0 } else { p + beats.round() * step }
+            }
+        };
+        self.seen.push_back((at, place));
+        while self.seen.len() > Self::WINDOW { self.seen.pop_front(); }
+        // The earliest any arrival puts this beat: arrival j, carried
+        // forward along the master's timeline, puts it
+        // `(at − tj) − (place − place_j)` before `at`.
+        let mut early = 0.0f64;
+        for &(t, pj) in &self.seen {
+            early = early.max(at.saturating_duration_since(t).as_secs_f64() - (place - pj));
+        }
+        at.checked_sub(Duration::from_secs_f64(early.min(period / 2.0))).unwrap_or(at)
+    }
+}
+
 /// An OpenDeck sends each beat by broadcast AND unicast (the unicast copy is
 /// not held back by Wi-Fi power save); the second copy lands within a few
 /// ms.  A real beat is never closer than 300 ms (200 BPM), so a beat from the
 /// same player inside `TWIN_MS` is the twin.
 pub const TWIN_MS: u64 = 100;
-pub fn beat_is_twin(last: &mut HashMap<u8, Instant>, player: u8, now: Instant) -> bool {
-    if let Some(t) = last.get(&player) {
-        if now.duration_since(*t) < Duration::from_millis(TWIN_MS) { return true; }
+
+/// The beats last taken from each player: when, and their beat in the bar.
+pub type RecentBeats = HashMap<u8, [Option<(Instant, u8)>; 2]>;
+
+/// A copy of a beat already taken, not a new one: inside `TWIN_MS` of the
+/// last, or with the beat-in-bar of one taken less than ¾ of a beat
+/// (`period_s`) ago.  A machine on two networks to the same players (Wi-Fi
+/// and a cable) hears every broadcast twice, the Wi-Fi copy up to a beacon
+/// interval late: 105-108 ms after the wired one here, past `TWIN_MS`, and
+/// each was taken as a master beat a quarter of a beat early, SYNC nudged
+/// the deck and it played ~10 ms late for 3-4 beats every ~6 s.  A real next
+/// beat has the next beat-in-bar; in a one-beat loop the same one comes a
+/// whole beat later.
+pub fn beat_is_twin(recent: &mut RecentBeats, player: u8, beat_in_bar: u8, period_s: f64, now: Instant) -> bool {
+    let r = recent.entry(player).or_default();
+    let copy_window = Duration::from_secs_f64((period_s.max(0.3) * 0.75).min(2.0));
+    for (t, bib) in r.iter().flatten() {
+        let dt = now.saturating_duration_since(*t);
+        if dt < Duration::from_millis(TWIN_MS) || (*bib == beat_in_bar && dt < copy_window) { return true; }
     }
-    last.insert(player, now);
+    r[1] = r[0];
+    r[0] = Some((now, beat_in_bar));
     false
 }
 
@@ -955,23 +1056,60 @@ fn listen_two(name: &str, port: u16, sock: UdpSocket, mut f: impl FnMut(&[u8], S
         }).ok()?;
     }
     drop(tx);
-    let latency = loopback_latency();
+    let mut net = LinkNet::from_env();
+    let start = Instant::now();
     thread::Builder::new().name(name.into()).spawn(move || {
         for (d, a, at) in rx {
-            if let Some(wait) = (at + latency).checked_duration_since(Instant::now()) { thread::sleep(wait); }
+            let due = start + net.deliver_at(at.duration_since(start));
+            if let Some(wait) = due.checked_duration_since(Instant::now()) { thread::sleep(wait); }
             if heard_from(a) { f(&d, a) }
         }
     }).ok()
 }
 
-/// `OPENDECK_LINK_LATENCY_MS`, with an own loopback address only: hear
-/// every Link packet that much later, as over Wi-Fi (tens to hundreds of
-/// ms), where two decks can each decide something before hearing the
-/// other's. Nothing else reads it.
-fn loopback_latency() -> Duration {
-    let ms = std::env::var("OPENDECK_LINK_LATENCY_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-    if ms > 0 { log::info!("ProDJ Link: hearing the loopback {ms} ms late"); }
-    Duration::from_millis(ms.min(2000))
+/// How a test network delivers Link packets, with an own loopback address
+/// only (nothing else reads these):
+/// - `OPENDECK_LINK_LATENCY_MS`: every packet that much late, as over Wi-Fi
+///   (tens to hundreds of ms), where two decks can each decide something
+///   before hearing the other's;
+/// - `OPENDECK_LINK_JITTER_MS`: plus a random 0..J ms each, in order (a
+///   packet never overtakes the one before);
+/// - `OPENDECK_LINK_BURST_MS`: held until the next multiple of B ms, as a
+///   phone or tablet's radio that dozes between access-point beacons
+///   (~102 ms) hears broadcasts in bursts.
+pub(crate) struct LinkNet { latency: Duration, jitter_ms: u64, burst_ms: u64, rng: u64, last: Duration }
+
+impl LinkNet {
+    fn from_env() -> LinkNet {
+        let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(2000);
+        let n = LinkNet::new(ms("OPENDECK_LINK_LATENCY_MS"), ms("OPENDECK_LINK_JITTER_MS"), ms("OPENDECK_LINK_BURST_MS"));
+        if n.latency > Duration::ZERO || n.jitter_ms > 0 || n.burst_ms > 0 {
+            log::info!("ProDJ Link: hearing the loopback {} ms late, +0..{} ms jitter, in {} ms bursts",
+                       n.latency.as_millis(), n.jitter_ms, n.burst_ms);
+        }
+        n
+    }
+
+    pub(crate) fn new(latency_ms: u64, jitter_ms: u64, burst_ms: u64) -> LinkNet {
+        LinkNet { latency: Duration::from_millis(latency_ms), jitter_ms, burst_ms, rng: 0x9E37_79B9_7F4A_7C15, last: Duration::ZERO }
+    }
+
+    /// When a packet that arrived at `at` (since some start) is handed on.
+    pub(crate) fn deliver_at(&mut self, at: Duration) -> Duration {
+        let mut due = at + self.latency;
+        if self.jitter_ms > 0 {
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            due += Duration::from_micros(self.rng % (self.jitter_ms * 1000));
+        }
+        if self.burst_ms > 0 {
+            let b = self.burst_ms as u128 * 1000;
+            let us = due.as_micros().div_ceil(b) * b;
+            due = Duration::from_micros(us as u64);
+        }
+        due = due.max(self.last);
+        self.last = due;
+        due
+    }
 }
 
 fn listen_one(name: &str, port: u16, sock: UdpSocket, mut f: impl FnMut(&[u8], SocketAddr) + Send + 'static) -> Option<thread::JoinHandle<()>> {
@@ -1232,6 +1370,32 @@ impl LinkState {
 
 /// Where a CDJ-3000 sends its Absolute Position packets: every device that
 /// has announced itself, except ourselves, each address once.
+/// SYNC's tempo: the speed that puts our track at the master's BPM.  Not
+/// limited to the deck's TEMPO RANGE (that limits the slider); up to WIDE's
+/// ±100 %.
+pub(crate) fn sync_tempo(master_bpm: f32, track_bpm: f32) -> f32 {
+    (master_bpm / track_bpm).clamp(0.01, 2.0)
+}
+
+/// SYNC's tempo step, once a loop on the Link thread: the deck's tempo set
+/// so its BPM is the master's, whatever the TEMPO RANGE (it limits the
+/// slider, not SYNC; this was ±16 %, so a deck needing more played off the
+/// master's BPM).  The deck's slider is not touched.  A master reading 0 BPM
+/// (stopped, or a CDJ-3000's WIDE slider at −100 %) is not followed: the deck
+/// keeps its tempo and `None` comes back.  While a phase nudge runs it owns
+/// the heard speed, so only the tempo is written.
+pub(crate) fn follow_master_tempo(master_bpm: f32, track_bpm: f32, fader_speed: &AtomicU32, speed: &AtomicU32, trim: f32, nudging: bool) -> Option<f32> {
+    if !(master_bpm > 0.0) || !(track_bpm > 0.0) { return None; }
+    let want = sync_tempo(master_bpm, track_bpm);
+    let have = f32::from_bits(fader_speed.load(Ordering::Relaxed));
+    if (want - have).abs() > 0.0002 {
+        fader_speed.store(want.to_bits(), Ordering::Relaxed);
+        if !nudging { speed.store((want * (1.0 + trim)).to_bits(), Ordering::Relaxed); }
+        log::debug!("ProDJ sync: tempo → {:+.2}% ({master_bpm:.2} BPM)", (want - 1.0) * 100.0);
+    }
+    Some(want)
+}
+
 fn position_targets(peers: &HashMap<u8, Ipv4Addr>, me: u8) -> Vec<Ipv4Addr> {
     let mut v: Vec<Ipv4Addr> = peers.iter().filter(|(p, _)| **p != me).map(|(_, a)| *a).collect();
     v.sort();
@@ -1251,7 +1415,7 @@ fn listen_beat(
     let sock = bind_shared(PORT_BEAT)?;
     log::info!("ProDJ Link: listening for beats on port {PORT_BEAT}");
     let tx = send_socket().ok()?;
-    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: HashMap::new() };
+    let mut rx = BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at: RecentBeats::new(), clock: MasterBeats::default() };
     spawn("prodj-rx-50001", PORT_BEAT, sock, move |data, addr| {
         log::debug!("ProDJ rx :50001 {} bytes from {addr} — {:02X?}", data.len(), data);
         diag_packet(50001, addr, data);
@@ -1266,12 +1430,14 @@ pub(crate) struct BeatRx {
     pub beat2_anchor: Arc<AtomicU64>,
     pub beat2_player: Arc<AtomicU32>,
     pub beat2_bib:    Arc<AtomicU32>,
-    pub last_beat_at: HashMap<u8, Instant>,
+    pub last_beat_at: RecentBeats,
+    /// The master's beat times, cleaned of network delay.
+    pub clock:        MasterBeats,
 }
 
 impl BeatRx {
     pub(crate) fn on_packet(&mut self, data: &[u8], addr: SocketAddr, now: Instant) -> Vec<Reply> {
-        let BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at } = self;
+        let BeatRx { link, beat2_bpm, beat2_anchor, beat2_player, beat2_bib, last_beat_at, clock } = self;
         let mut out = Vec::new();
         if note_position(link, data, now) { return out; }
         if let Some(b) = ProDjLink::parse_beat(data) {
@@ -1279,7 +1445,9 @@ impl BeatRx {
             // An OpenDeck sends each beat by broadcast AND unicast (see the
             // sender); the second copy lands within a few ms.  A real beat is
             // never closer than 300 ms (200 BPM), so drop the twin.
-            if beat_is_twin(last_beat_at, b.player, now) { return out; }
+            let eff_bpm = (b.bpm * b.pitch) as f64;
+            let period_s = if eff_bpm > 1.0 { 60.0 / eff_bpm } else { 0.3 };
+            if beat_is_twin(last_beat_at, b.player, b.beat_in_bar, period_s, now) { return out; }
             if let Ok(mut m) = link.peer_heard.lock() {
                 let h = m.entry(b.player).or_default();
                 h.beat_at = Some(now);
@@ -1309,6 +1477,8 @@ impl BeatRx {
             }
             if master == b.player {
                 link.master_bpm.store(eff.to_bits(), Ordering::Relaxed);
+                let at = clock.on_beat(now, eff);
+                if let Ok(mut m) = link.master_beat_at.lock() { *m = Some(at); }
                 link.master_beat_seq.fetch_add(1, Ordering::Relaxed);
             }
             return out;
@@ -1871,8 +2041,10 @@ impl ProDjSender {
                             let ch = st.channels.max(1) as u64;
                             let lp = st.loop_active.load(Ordering::Relaxed).then(|| (
                                 st.loop_start.load(Ordering::Relaxed) / ch, st.loop_end.load(Ordering::Relaxed) / ch));
+                            let (fl, drained) = st.in_flight.parts();
+                            let drained = st.in_flight.counts_down().then(|| drained as f64 / ch as f64);
                             let to_next = clock.tick(grid, st.sample_rate, st.position.load(Ordering::Relaxed) / ch,
-                                                     st.in_flight.load(Ordering::Relaxed) as f64 / ch as f64, lp, dt * rate, rate);
+                                                     fl as f64 / ch as f64, drained, lp, dt * rate, rate);
                             // Sleep-to-deadline for the last stretch before a beat.
                             let landed = if to_next > 0.0 && to_next < 0.0015 {
                                 let target = now + Duration::from_secs_f64(to_next);
@@ -2049,21 +2221,17 @@ impl ProDjSender {
                     if sync && cur_grid.is_some() {
                         let grid = cur_grid.as_ref().unwrap();
                         let master_bpm = f32::from_bits(link.master_bpm.load(Ordering::Relaxed));
-                        if master_bpm > 0.0 {
-                            // Tempo: set the fader so our effective BPM equals the master's.
-                            let want = (master_bpm / grid.bpm as f32).clamp(1.0 - 0.16, 1.0 + 0.16);
-                            let have = fader as f32;
-                            let trimmed = want * (1.0 + phase.trim() as f32);
-                            if (want - have).abs() > 0.0002 {
-                                st.fader_speed.store(want.to_bits(), Ordering::Relaxed);
-                                if nudge.is_none() { st.speed.store(trimmed.to_bits(), Ordering::Relaxed); }
-                                log::debug!("ProDJ sync: tempo → {:+.2}% ({master_bpm:.2} BPM)", (want - 1.0) * 100.0);
-                            }
+                        if let Some(want) = follow_master_tempo(master_bpm, grid.bpm as f32, &st.fader_speed, &st.speed, phase.trim() as f32, nudge.is_some()) {
                             // Phase: on each master beat, nudge toward phase 0.
                             let seq = link.master_beat_seq.load(Ordering::Relaxed);
                             if seq != seen_master_beat {
                                 seen_master_beat = seq;
-                                if let Some((_, frac)) = clock.beat_now {
+                                if let Some((_, frac_now)) = clock.beat_now {
+                                    // Where we were when the master's beat fell (MasterBeats),
+                                    // not now: the packet's delay, and this loop's, taken off.
+                                    let fell = link.master_beat_at.lock().ok().and_then(|m| *m);
+                                    let since = fell.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64().min(0.25));
+                                    let frac = (frac_now - since * master_bpm as f64 / 60.0).rem_euclid(1.0);
                                     let held = f32::from_bits(link.sync_offset.load(Ordering::Relaxed)) as f64;
                                     // One line per master beat: the end-to-end SHIFT GRID
                                     // test (tools/test_shift_grid.py) reads these.
@@ -2162,7 +2330,117 @@ impl ProDjSender {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::{pick_number, six_player_ok, ClaimAction, ClaimGuard, LinkState, ride, share_ports, FOLLOW_HOST};
+    use super::{ClaimAction, ClaimGuard, Duration, FOLLOW_HOST, Instant, LinkNet, LinkState, MasterBeats, pick_number, ride, share_ports, six_player_ok};
+
+    /// The tester's "SYNC doesn't keep sync" on Wi-Fi: beats that arrive
+    /// 20 ms late, jittered 0-40 ms and held for the ~102 ms beacon.  Taken
+    /// as they arrive they land 90 ms late on average and wander over
+    /// 125 ms; cleaned, ~34 ms and ~22 ms.  Not all the way to the fixed
+    /// 20 ms: 126 BPM's beat is almost exactly 4 2/3 beacons, so which part
+    /// of the beacon wait a beat gets changes only slowly, and that part is
+    /// a bias no window of arrivals can see.  On a wire nothing moves.
+    #[test]
+    fn beats_through_wifi_are_timed_by_the_earliest_arrivals() {
+        let t0 = Instant::now();
+        let period = Duration::from_secs_f64(60.0 / 126.0);
+        let run = |mut net: LinkNet| {
+            let mut mb = MasterBeats::default();
+            let (mut raw, mut clean) = (vec![], vec![]);
+            for k in 0..200u32 {
+                let fell = period * k;
+                let at = t0 + net.deliver_at(fell);
+                let got = mb.on_beat(at, 126.0);
+                if k >= 64 {
+                    let ms = |t: Instant| (t.duration_since(t0).as_secs_f64() - fell.as_secs_f64()) * 1000.0;
+                    raw.push(ms(at));
+                    clean.push(ms(got));
+                }
+            }
+            let span = |v: &[f64]| v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            (mean(&raw), span(&raw), mean(&clean), span(&clean))
+        };
+        let (raw_mean, raw_span, mean, span) = run(LinkNet::new(20, 40, 102));
+        eprintln!("wifi: arrivals {raw_mean:.1} ms late (span {raw_span:.1}); cleaned {mean:.1} ms (span {span:.1})");
+        assert!(raw_mean > 50.0 && raw_span > 80.0, "the model is as bad as Wi-Fi");
+        assert!(mean < 40.0, "cleaned beats {mean:.1} ms late (arrivals {raw_mean:.1})");
+        assert!(span < 30.0, "cleaned beats wander {span:.1} ms (arrivals {raw_span:.1})");
+        let (_, _, wired, wired_span) = run(LinkNet::new(0, 0, 0));
+        assert!(wired.abs() < 0.5 && wired_span < 0.5, "on a wire: {wired:.2} ms, span {wired_span:.2}");
+        // A new track (a tempo step past JUMP) starts the window over, at
+        // once: no stale beats.
+        let mut mb = MasterBeats::default();
+        for k in 0..70u32 { mb.on_beat(t0 + period * k, 126.0); }
+        let later = t0 + period * 70 + Duration::from_millis(30);
+        assert_eq!(mb.on_beat(later, 140.0), later, "a new track: the arrival as it stands");
+    }
+
+    /// The XDJ + Brick case: a master whose tempo never sits still (a DVS
+    /// record, read every beat a little differently: here ±0.4 % of
+    /// wobble, the Brick's own log) heard over Wi-Fi.  Every beat's tempo
+    /// differs from the last by more than 0.05 %, which once started the
+    /// window over each beat, so the deck chased raw arrivals: ~90 ms late,
+    /// wandering over 100.  Carried along the master's own timeline the
+    /// window survives, and the beats come out as clean as a steady
+    /// master's.
+    #[test]
+    fn a_wobbling_master_over_wifi_keeps_its_clean_beats() {
+        let t0 = Instant::now();
+        let mut net = LinkNet::new(20, 40, 102);
+        let mut mb = MasterBeats::default();
+        let (mut raw, mut clean) = (vec![], vec![]);
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut fell = 0.0f64;
+        let mut prev_bpm = 126.0f64;
+        for k in 0..300u32 {
+            // The record's tempo: a slow sway of ±0.3 % plus ±0.1 % of reading noise.
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            let noise = (rng % 2001) as f64 / 1000.0 - 1.0;
+            let bpm = 126.0 * (1.0 + 0.003 * (k as f64 * 0.11).sin() + 0.001 * noise);
+            if k > 0 { fell += 0.5 * (60.0 / bpm + 60.0 / prev_bpm); }
+            prev_bpm = bpm;
+            let fell_d = Duration::from_secs_f64(fell);
+            let at = t0 + net.deliver_at(fell_d);
+            let got = mb.on_beat(at, bpm as f32);
+            if k >= 64 {
+                let ms = |t: Instant| (t.duration_since(t0).as_secs_f64() - fell) * 1000.0;
+                raw.push(ms(at));
+                clean.push(ms(got));
+            }
+        }
+        let span = |v: &[f64]| v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min);
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let (rm, rs, m, s) = (mean(&raw), span(&raw), mean(&clean), span(&clean));
+        eprintln!("wobbling master over wifi: arrivals {rm:.1} ms late (span {rs:.1}); cleaned {m:.1} ms (span {s:.1})");
+        assert!(rm > 50.0 && rs > 80.0, "the model is as bad as Wi-Fi");
+        assert!(m < 40.0, "cleaned beats {m:.1} ms late (arrivals {rm:.1})");
+        assert!(s < 30.0, "cleaned beats wander {s:.1} ms (arrivals {rs:.1})");
+        assert!(clean.iter().all(|&c| c >= -2.0), "never before the beat fell");
+    }
+
+    /// The test network's Wi-Fi model: late, jittered but in order, and in
+    /// bursts on the beacon interval.
+    #[test]
+    fn a_test_network_delivers_late_in_order_and_in_bursts() {
+        use super::LinkNet;
+        use std::time::Duration;
+        let ms = |v: u64| Duration::from_millis(v);
+        let mut plain = LinkNet::new(0, 0, 0);
+        assert_eq!(plain.deliver_at(ms(5)), ms(5), "no settings: as it came");
+        let mut late = LinkNet::new(30, 0, 0);
+        assert_eq!(late.deliver_at(ms(5)), ms(35));
+        let mut wifi = LinkNet::new(20, 40, 100);
+        let mut prev = Duration::ZERO;
+        for i in 0..200u64 {
+            let at = ms(i * 7);
+            let d = wifi.deliver_at(at);
+            assert!(d >= at + ms(20), "never earlier than the latency");
+            assert!(d <= at + ms(20 + 40 + 100), "never later than latency + jitter + one burst");
+            assert_eq!(d.as_micros() % 100_000, 0, "only on a burst");
+            assert!(d >= prev, "in order");
+            prev = d;
+        }
+    }
     use opendeck_link::ProDjLink;
     use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
@@ -2501,17 +2779,28 @@ mod peer_phase_tests {
 
     #[test]
     fn twin_beats_within_100ms_are_dropped_and_real_ones_kept() {
-        let mut last = HashMap::new();
+        let mut last = RecentBeats::new();
         let t0 = Instant::now();
-        assert!(!beat_is_twin(&mut last, 3, t0));
-        assert!(beat_is_twin(&mut last, 3, t0 + Duration::from_millis(5)));    // the unicast copy
-        assert!(!beat_is_twin(&mut last, 4, t0 + Duration::from_millis(5)));   // another player
-        assert!(!beat_is_twin(&mut last, 3, t0 + Duration::from_millis(300))); // the next beat (200 BPM)
+        assert!(!beat_is_twin(&mut last, 3, 1, 0.3, t0));
+        assert!(beat_is_twin(&mut last, 3, 1, 0.3, t0 + Duration::from_millis(5)));    // the unicast copy
+        assert!(!beat_is_twin(&mut last, 4, 1, 0.3, t0 + Duration::from_millis(5)));   // another player
+        assert!(!beat_is_twin(&mut last, 3, 2, 0.3, t0 + Duration::from_millis(300))); // the next beat (200 BPM)
     }
+
 }
 
 #[cfg(test)]
 mod sync_offset_tests {
+    /// SYNC reaches the master's BPM past ±16 %: a 118 BPM track under a
+    /// 140 BPM master plays at 140 (it stopped at 136.9).
+    #[test]
+    fn sync_reaches_the_masters_bpm_past_16_percent() {
+        for (master, track) in [(140.0f32, 118.0f32), (128.0, 126.0), (100.0, 128.0), (174.0, 120.0)] {
+            let got = track * super::sync_tempo(master, track);
+            assert!((got - master).abs() < 0.01, "{track} under {master}: plays at {got}");
+        }
+    }
+
     use super::{phase_err, PhaseAct, SyncPhase};
     use super::{broadcast_for, heard_on};
     use std::net::{Ipv4Addr, SocketAddr};
@@ -2764,7 +3053,7 @@ mod playhead_estimate_tests {
             let mut cur = heard + ahead as f64;
             while cur >= b as f64 { cur -= (b - a) as f64; }
             let cur = ((cur as u64) / 512) * 512;
-            if est.update(cur.max(a), ahead as f64, Some((a, b)), step, SR) { wraps += 1; }
+            if est.update(cur.max(a), ahead as f64, None, Some((a, b)), step, SR) { wraps += 1; }
             out.push(est.frames);
         }
         (out, wraps)
@@ -2822,7 +3111,7 @@ mod playhead_estimate_tests {
         let step = SR as f64 / 1000.0;
         for i in 1..=2000u64 {
             let heard = 100_000 + i * 48;
-            est.update(heard + 4_000, 4_000.0, None, step, SR);
+            est.update(heard + 4_000, 4_000.0, None, None, step, SR);
         }
         assert!((est.frames - (100_000.0 + 2000.0 * 48.0)).abs() < 600.0, "{}", est.frames);
     }
@@ -2871,7 +3160,7 @@ mod beat_clock_tests {
                 while cur >= b { cur -= b - a; }
             }
             let cur = (cur as u64 / 512) * 512;
-            let to_next = clock.tick(&g, SR, cur, AHEAD, lp_now, step, SR as f64);
+            let to_next = clock.tick(&g, SR, cur, AHEAD, None, lp_now, step, SR as f64);
             let landed = (to_next > 0.0 && to_next < 0.0015).then(|| to_next * SR as f64);
             if let Some(b) = clock.finish(&g, SR, landed, lp_now) { sent.push((ms, b)); }
         }
@@ -2943,7 +3232,7 @@ mod listener_tests {
             link: Arc::clone(link),
             beat2_bpm: Arc::new(AtomicU32::new(0)), beat2_anchor: Arc::new(AtomicU64::new(0)),
             beat2_player: Arc::new(AtomicU32::new(0)), beat2_bib: Arc::new(AtomicU32::new(0)),
-            last_beat_at: HashMap::new(),
+            last_beat_at: RecentBeats::new(), clock: MasterBeats::default(),
         }
     }
     /// A playing deck's status, with a track at `bpm` and `pitch`.
@@ -3143,6 +3432,35 @@ mod listener_tests {
         assert_eq!(link.master_beat_seq.load(Ordering::Relaxed), 1, "twin dropped");
         rx.on_packet(&beat(2, 128.0, 1.02), from(CDJ, PORT_BEAT), t0 + Duration::from_millis(460));
         assert_eq!(link.master_beat_seq.load(Ordering::Relaxed), 2, "the next beat counts");
+    }
+
+    /// The desktop bench, on a cable and Wi-Fi to the same network, took
+    /// the Wi-Fi copy of the XDJ's beat (106 ms after the wired one) as a
+    /// new master beat every ~6 s: SYNC read the deck a quarter beat ahead,
+    /// nudged it, and its clicks came ~10 ms late for 3-4 beats.  A copy is
+    /// the same beat however late it lands; a real next beat counts, and so
+    /// does a one-beat loop's, which repeats its beat-in-bar a beat later.
+    #[test]
+    fn a_late_wifi_copy_of_the_masters_beat_is_not_a_new_beat() {
+        let link = LinkState::new(ME);
+        link.master_player.store(2, Ordering::Relaxed);
+        let mut rx = beat_rx(&link);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let seq = |link: &LinkState| link.master_beat_seq.load(Ordering::Relaxed);
+        let at = |bib: u8| { let mut p = beat(2, 128.0, 1.008); p[0x5c] = bib; p };
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(0));
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(106));        // the Wi-Fi copy
+        assert_eq!(seq(&link), 1, "a copy 106 ms late is the same beat");
+        rx.on_packet(&at(2), from(CDJ, PORT_BEAT), ms(465));        // the next beat
+        rx.on_packet(&at(1), from(CDJ, PORT_BEAT), ms(470));        // beat 1's copy, later still
+        rx.on_packet(&at(2), from(CDJ, PORT_BEAT), ms(571));        // beat 2's copy
+        assert_eq!(seq(&link), 2, "copies after the next beat are not beats either");
+        rx.on_packet(&at(3), from(CDJ, PORT_BEAT), ms(930));
+        assert_eq!(seq(&link), 3);
+        // A one-beat loop: the same beat-in-bar, a beat apart, every time.
+        for k in 1..=4u64 { rx.on_packet(&at(3), from(CDJ, PORT_BEAT), ms(930 + k * 465)); }
+        assert_eq!(seq(&link), 7, "a one-beat loop's beats all count");
     }
 
     #[test]

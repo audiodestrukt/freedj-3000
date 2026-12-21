@@ -88,6 +88,8 @@ naga     = { version = "22.1", features = ["wgsl-in", "msl-out", "glsl-out", "sp
 # AES67 network output (audio_aes67.rs): sockets, so not in a browser.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 opendeck-aes67    = { workspace = true }
+# MIDI from opendeck-hub over UDP (surface/midi.rs, `[surface.midi] udp`).
+opendeck-midihub  = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 midir             = { workspace = true }

@@ -110,7 +110,7 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       linux_aarch64_artifact: OpenDeck-${{ needs.version.outputs.version }}-linux-aarch64
 
-  # The RK3326 handhelds' port zip, smoke-tested under qemu.
+  # The RK3326 handhelds' port zip and the TrimUI zip (same binary), smoke-tested under qemu.
   r36:
     needs: version
     uses: ./.github/workflows/r36.yml
@@ -158,6 +158,12 @@ jobs:
 
           ### R36 handhelds (experimental)
           `…-r36.zip` for the RK3326 handhelds (R36S, R36 Ultra and kin) on ArkOS, dArkOS, ROCKNIX, EmuELEC or a stock image: unzip it into the SD card's roms folder (it adds `ports/` and, for EmuELEC, `ports_scripts/`), put music in `ports/opendeck/music/`, start **OpenDeck** from the Ports menu. A USB Ethernet adapter on the OTG port puts it on DJ Link. The pad is the deck's controls; the button table is in `opendeck/README.md`. PortMaster is used when installed, not needed.
+          MD
+          fi
+          if has 'OpenDeck-*-trimui.zip'; then cat >> $N <<'MD'
+
+          ### TrimUI handhelds (experimental)
+          `…-trimui.zip` for the TrimUI Brick (tested), Brick Pro and Smart Pro (untried) on their stock firmware: unzip it onto the SD card's root, merging (it adds `Apps/OpenDeck/` and a `Roms/ports/` entry), put music in `/mnt/SDCARD/Music`, start **OpenDeck** from the Apps menu. Two decks; a 4-output USB interface (MAYA44) gives each deck its own pair of outputs. Details in `Apps/OpenDeck/README.md`.
           MD
           fi
           # One section for every plugin build there is: the deck is the same

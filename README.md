@@ -114,6 +114,7 @@ what was tested where, is [docs/FEATURES.md](docs/FEATURES.md).
   low-power boards. All three hold a tone within 0.2 cents from −16 % to
   +16 %.
 - OUTPUT GAIN: 0 to −30 dB, never a boost, ramped so a change never clicks.
+- OUTPUT LATENCY: what an output hides (a USB interface, Bluetooth), set by ear in 1 ms steps either way and kept per output device; a synced deck moves with it at once.
 - AES67 network output (`OPENDECK_OUT=aes67`): straight into a networked
   mixer, no sound card, on the mixer's PTP clock. A multi-layer deck sends
   one stream per layer (`OpenDeck <host> A` … `D`), each on its own mixer
@@ -414,6 +415,7 @@ The keyboard stands in for the deck's buttons on a desktop.
 | `R` · hold `Shift`+`R` | REV: reverse play on / off · SLIP REV (reverse while held, then on where forward play would be) |
 | `W` / `E` · `Shift`+`W` / `E` | BEAT JUMP ◀ / ▶ · the jump value down / up (CALL/DELETE + BEAT JUMP) |
 | `N` · `[` / `]` · `Delete` | Memory cue: set · CALL previous / next · delete |
+| `1` / `2` · `3` · `4` | LOOP IN / LOOP OUT · RELOOP / EXIT · 4-beat loop (again leaves it) |
 | `A` | GRID ADJUST (the arrows then move the grid) |
 | `Z` / `X` | Zoom the enlarged waveform in / out |
 | `C` | Waveform colour: RGB → 3 BAND → BLUE |
@@ -475,7 +477,10 @@ the Pi, are mapped to deck actions in `controllers.toml`, with LED feedback
 `docs/reference/dj2go-midi-map.md`): play, cue, sync, loop in/out, pitch
 fader, jog, browse knob and load. `--deck A` (default) or `--deck B` picks
 which side of the controller drives this instance, so two OpenDeck instances
-can share one DJ2Go. To map a different controller, run
+can share one DJ2Go. When the decks are separate devices (handhelds, Pis),
+`opendeck-hub` on the machine the controller is plugged into sends its MIDI
+to each of them over UDP and their LEDs back
+([control-surfaces.md](docs/hardware/control-surfaces.md#one-controller-several-devices-opendeck-hub)). To map a different controller, run
 `opendeck --midi-learn`: pick the controller, then press each control as it
 asks (Enter skips one); it writes the mapping into `controllers.toml`. By
 hand: run with `RUST_LOG=opendeck_app::surface=debug`; every message is logged.
@@ -489,6 +494,13 @@ of a core). `OPENDECK_STRETCH=bungee` switches to [Bungee](https://github.com/ku
 cost. `OPENDECK_STRETCH=wsola` is the engine for boards that cannot afford
 either: a time-domain WSOLA (the SoundTouch family old Mixxx used), pure
 Rust, a sixth of Bungee again, with that family's sound at large ratios.
+`OPENDECK_STRETCH=r3-short` is R3 with its short window: R3's engine at
+about half the cost and lower latency, with beats as exact as R3's (0.5 ms,
+no wobble). It is the one for handhelds: full R3 needs 1.31 of a TrimUI
+Brick core per deck and cannot keep up there.
+`OPENDECK_STRETCH=r2` is Rubber Band's older real-time engine, about half
+R3's cost, but it places beats less exactly (a click can come out up to
+~10 ms off where R3 and Bungee hold 0.3 ms), so it is not the one for SYNC.
 With master tempo off it is a plain varispeed read. Compare them on your
 own tracks, master tempo on, blind:
 
@@ -527,7 +539,9 @@ on an all-CDJ-3000 network.
 **Sync.** It listens on 50001 and 50002. SYNC follows the master's tempo and
 phase. MASTER hands over both ways with a real XDJ. While synced, a jog nudge
 is kept as a phase offset, as a CDJ does, until SYNC is pressed again or
-SHIFT GRID writes it into the grid.
+SHIFT GRID writes it into the grid.  As on a CDJ, a synced deck ignores its
+tempo slider (it reaches the master's BPM whatever its TEMPO RANGE), and with
+SYNC off the tempo holds until the slider passes it.
 
 **FOLLOW (a mirror of a real deck).** `--follow N` (or `OPENDECK_FOLLOW=N`;
 a plugin deck's saved `follow`, which Overdeck's `follow = N` sets) makes the

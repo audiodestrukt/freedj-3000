@@ -324,6 +324,8 @@ impl OpenDeck {
             follow,
             // The host's output: no sound card of its own.
             audio_device: None,
+            audio_channels: None,
+            flip_view: None,
             layer: None,
         };
         match DeckHost::get() {

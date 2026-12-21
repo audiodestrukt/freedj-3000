@@ -926,7 +926,7 @@ pub(crate) fn draw_faceplate(ui: &Ui, ctx: &egui::Context, snap: &DeckSnapshot, 
 
     // ── Tempo fader: slot + silver handle at the live pitch ──────────────────
     let ft  = f.fader;
-    let pos = crate::input::speed_to_fader(snap.fader_speed, snap.tempo_range).clamp(0.0, 1.0);
+    let pos = snap.fader_drawn.unwrap_or_else(|| crate::input::speed_to_fader(snap.fader_speed, snap.tempo_range)).clamp(0.0, 1.0);
     let hy  = ft.max.y - pos * ft.height();
     fader_slot(p, ft);
     fader_knob(p, ctx, chrome, ft, hy);
@@ -1260,7 +1260,7 @@ fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay
     p.rect_filled(hdr, 0.0, BAR);
     text(ui, Pos2::new(hdr.min.x + h * 0.02, hdr.center().y), Align2::LEFT_CENTER, "UTILITY", h * 0.030, TEXT);
     text(ui, Pos2::new(hdr.max.x - h * 0.02, hdr.center().y), Align2::RIGHT_CENTER,
-         "select: step value   ·   BACK: exit", h * 0.020, DIM);
+         "select: step value   ·   ◀ ▶: back / on   ·   BACK: exit", h * 0.020, DIM);
 
     let body = middle_band(lay);
     p.rect_filled(body, 0.0, BG);
@@ -1268,6 +1268,8 @@ fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay
     let pad   = h * 0.025;
     // Rows shrink to fit the band (the phone's is short).
     let row_h = (h * 0.062).min((body.height() - 2.0 * pad) / MENU.len() as f32);
+    // The text shrinks with the rows: on a short band it overran its row.
+    let size = (h * 0.028).min(row_h * 0.62);
     for (i, (setting, label)) in MENU.iter().enumerate() {
         let y0  = body.min.y + pad + i as f32 * row_h;
         let row = Rect::from_min_max(Pos2::new(body.min.x + pad, y0), Pos2::new(body.max.x - pad, y0 + row_h - h * 0.006));
@@ -1275,11 +1277,14 @@ fn draw_menu(ui: &Ui, settings: &Settings, stems: StemsState, cursor: usize, lay
         let sel = i == cursor;
         p.rect_filled(row, 3.0, if sel { TEXT } else if down { KEY_HI } else { KEY_LO });
         let ink = if sel { BG } else { TEXT };
-        text(ui, Pos2::new(row.min.x + h * 0.02, row.center().y), Align2::LEFT_CENTER, *label, h * 0.028, ink);
+        text(ui, Pos2::new(row.min.x + h * 0.02, row.center().y), Align2::LEFT_CENTER, *label, size, ink);
         text(ui, Pos2::new(row.max.x - h * 0.02, row.center().y), Align2::RIGHT_CENTER,
              match setting { crate::settings::Setting::Stems => stems.menu_value().unwrap_or_else(|| settings.value(*setting)), _ => settings.value(*setting) },
-             h * 0.028, if sel { BG } else { BLUE });
-        if clicked { out.push(Event::Ui(UiEvent::MenuTap(i))); }
+             size, if sel { BG } else { BLUE });
+        if clicked {
+            let left = ui.input(|r| r.pointer.interact_pos()).is_some_and(|p| p.x < row.center().x);
+            out.push(Event::Ui(UiEvent::MenuTap(i, Settings::tap_dir(*setting, left))));
+        }
     }
 
 }

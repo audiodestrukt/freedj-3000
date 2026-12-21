@@ -31,6 +31,14 @@ pub struct Surface {
     /// Shown in the log; a user surface with the same name replaces the
     /// built-in preset of that name.
     pub name: String,
+    /// Take the controls (buttons, encoders, faders, LEDs) of another
+    /// surface, usually a preset, for any list this one leaves empty: a
+    /// DJ2Go reached through opendeck-hub is `like = "dj2go"` plus
+    /// `[surface.midi] udp = ":7000"`.
+    pub like: Option<String>,
+    /// How many decks share this controller, for `deck_pick` (one browse
+    /// knob picking which deck's browser it drives).  Default 1.
+    pub decks: Option<u8>,
     pub midi: Option<MidiTransport>,
     pub i2c:  Option<I2cTransport>,
     #[serde(default)] pub button:  Vec<Button>,
@@ -43,7 +51,20 @@ pub struct Surface {
 #[serde(deny_unknown_fields)]
 pub struct MidiTransport {
     /// Substring of the MIDI port name (as `aconnect -l` / the log shows it).
+    #[serde(default)]
     pub port: String,
+    /// Instead of a port: listen for opendeck-hub's MIDI on this UDP address
+    /// (`":7000"`, `"0.0.0.0:7000"`), and send LEDs back to the hub.
+    pub udp: Option<String>,
+    /// Instead of a port: a HID controller OpenDeck translates to MIDI
+    /// itself.  `"s2"`: the Traktor Kontrol S2 MK2 (Linux).
+    pub hid: Option<String>,
+    /// Also send every message this surface gets to these UDP addresses,
+    /// as opendeck-hub does (`"ODMI"` + raw MIDI): the controller stays
+    /// plugged into this deck while a mixer elsewhere (Overdeck's
+    /// `[[midi]] udp`) takes the controls this deck doesn't use.
+    #[serde(default)]
+    pub forward: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +269,12 @@ pub enum Indicator {
     Vinyl,
     /// Another player is on the Link network.
     Linked,
-    HotCue0, HotCue1, HotCue2, HotCue3, HotCue4, HotCue5, HotCue6, HotCue7,
+    // `hot_cue_0` is how docs/hardware/control-surfaces.md spells them;
+    // `hot_cue0` is serde's own spelling, kept for files already written.
+    #[serde(alias = "hot_cue_0")] HotCue0, #[serde(alias = "hot_cue_1")] HotCue1,
+    #[serde(alias = "hot_cue_2")] HotCue2, #[serde(alias = "hot_cue_3")] HotCue3,
+    #[serde(alias = "hot_cue_4")] HotCue4, #[serde(alias = "hot_cue_5")] HotCue5,
+    #[serde(alias = "hot_cue_6")] HotCue6, #[serde(alias = "hot_cue_7")] HotCue7,
     /// This surface's own SHIFT is held.
     Shift,
     /// Always on (a power light).
@@ -265,7 +291,7 @@ pub enum ActionName {
     TempoNudge, Load, Back, Eject, Shift, Cue, HotCue, JogTouch,
     SlipReverse, Reverse, Forward, BeatJumpBack, BeatJumpForward, Quantize,
     TimeMode, AutoCue, WaveColor, PhaseView, Zoom, Screen, PerformMode, PerformBank, PerformDelete, TagTrack,
-    Jog, Browse, Tempo, Needle,
+    Jog, Browse, Tempo, Needle, DeckPick, DeckPickPush,
 }
 
 /// The parameter fields a control table may carry.
@@ -311,6 +337,7 @@ pub fn resolve(n: ActionName, p: Params) -> Result<Action, String> {
         N::PerformMode => Action::PerformMode { mode: p.mode.ok_or_else(|| need("mode"))? },
         N::PerformBank => Action::PerformBank, N::PerformDelete => Action::PerformDelete, N::TagTrack => Action::TagTrack,
         N::Jog => Action::Jog, N::Browse => Action::Browse, N::Tempo => Action::Tempo, N::Needle => Action::Needle,
+        N::DeckPick => Action::DeckPick, N::DeckPickPush => Action::DeckPickPush,
     };
     // Anything set that the action did not consume is a stray.
     let takes = |f: &str| matches!((n, f),
@@ -403,6 +430,13 @@ pub enum Action {
     Jog,
     /// The browse knob.
     Browse,
+    /// One browse knob for several decks (`decks = N` on the surface):
+    /// turning picks a deck (its screen framed) while no browser is open,
+    /// and scrolls the open one.
+    DeckPick,
+    /// Its push: opens the picked deck's browser; in it, a push loads (or
+    /// enters a folder), a long push (half a second) is BACK.
+    DeckPickPush,
     // ── faders ───────────────────────────────────────────────────────────────
     /// The tempo fader (absolute).
     Tempo,
@@ -426,7 +460,7 @@ impl Action {
     pub fn allowed_on(&self, kind: Kind) -> bool {
         use Action::*;
         match self {
-            Jog | Browse => kind == Kind::Encoder,
+            Jog | Browse | DeckPick => kind == Kind::Encoder,
             Tempo | Needle => kind == Kind::Fader,
             TempoNudge { .. } | Zoom { .. } | BeatJump { .. } => matches!(kind, Kind::Button | Kind::Encoder),
             _ => kind == Kind::Button,
@@ -453,6 +487,32 @@ impl SurfaceFile {
         Ok(file)
     }
 
+    /// Fill each `like = "name"` surface's empty control lists from the
+    /// surface it names.  Run after every file is merged, so a user surface
+    /// can be like a preset.
+    pub fn resolve_like(&mut self) { self.resolve_like_with(&SurfaceFile::default()); }
+
+    /// As [`Self::resolve_like`], where `presets` are the built-in surfaces
+    /// as they were before the user's file replaced any: so a surface can be
+    /// like the preset it replaces (`name = "s2"`, `like = "s2"`), to change
+    /// its transport and keep its controls.
+    pub fn resolve_like_with(&mut self, presets: &SurfaceFile) {
+        let all = self.surface.clone();
+        for s in &mut self.surface {
+            let Some(base) = s.like.as_deref() else { continue };
+            let found = all.iter().find(|x| x.name == base && x.name != s.name)
+                .or_else(|| presets.surface.iter().find(|x| x.name == base));
+            let Some(b) = found else {
+                log::error!("surface {}: like = {base:?}, but there is no surface of that name", s.name);
+                continue;
+            };
+            if s.button.is_empty()  { s.button  = b.button.clone(); }
+            if s.encoder.is_empty() { s.encoder = b.encoder.clone(); }
+            if s.fader.is_empty()   { s.fader   = b.fader.clone(); }
+            if s.led.is_empty()     { s.led     = b.led.clone(); }
+        }
+    }
+
     /// Merge `other` over `self`: a surface with a name already present
     /// replaces it; new names are appended.
     pub fn merge(&mut self, other: SurfaceFile) {
@@ -470,6 +530,13 @@ impl SurfaceFile {
             let is_midi = s.midi.is_some();
             let is_i2c = s.i2c.is_some();
             if is_midi == is_i2c { return err(s, "needs exactly one of [surface.midi] or [surface.i2c]".into()); }
+            if let Some(m) = &s.midi {
+                let sources = usize::from(!m.port.is_empty()) + usize::from(m.udp.is_some()) + usize::from(m.hid.is_some());
+                if sources == 0 { return err(s, "[surface.midi] needs a port (or udp for opendeck-hub, or hid)".into()); }
+                if sources > 1 { return err(s, "[surface.midi] sets more than one of port, udp and hid — pick one".into()); }
+                if m.udp.as_ref().is_some_and(|u| u.trim().is_empty()) { return err(s, "[surface.midi] udp is empty".into()); }
+                if let Some(h) = &m.hid { if h != "s2" { return err(s, format!("[surface.midi] hid = {h:?}: the one known is \"s2\" (Traktor Kontrol S2 MK2)")); } }
+            }
             if let Some(i) = &s.i2c {
                 if i.poll_hz == 0 || i.poll_hz > 5000 { return err(s, format!("poll_hz {} must be 1–5000", i.poll_hz)); }
                 if i.address > 0x7F { return err(s, format!("address 0x{:02X} is not a 7-bit I2C address", i.address)); }

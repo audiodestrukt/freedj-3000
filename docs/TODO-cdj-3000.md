@@ -108,7 +108,7 @@ model for the waveform altogether.
 | Item | Who | Size |
 |---|---|---|
 | Why both bend directions moved the CDJ's own grid left (one-beat wrap?): a slow, larger bend each way, several times | — | S |
-| Grids hand-edited during the 48 kHz start-up bug were saved at the wrong rate: reset those tracks' grids, or detect and convert | all | S |
+| ~~Grids hand-edited during the 48 kHz start-up bug were saved at the wrong rate~~: `grids.json` keeps seconds since 2026-12-19, so it cannot happen again; a grid already saved at the wrong rate can't be told apart, RESET it | all | done |
 | freedj as the synced deck: SHIFT GRID's visible result on freedj's screen (the e2e test checks phase, not pixels) | all | S |
 
 ## CDJ over HID-over-LINK (`docs/design/cdj-hid-display.md`)

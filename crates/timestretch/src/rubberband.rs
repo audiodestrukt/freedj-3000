@@ -29,6 +29,26 @@ impl Drop for RbHandle {
 }
 
 
+/// Which of Rubber Band's engines a stage runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RbMode {
+    /// R3 ("Finer"): the reference.
+    R3,
+    /// R3 with the short window: about half R3's cost.
+    R3Short,
+    /// R2 ("Faster").
+    R2,
+}
+
+impl RbMode {
+    fn options(self) -> std::os::raw::c_int {
+        match self { RbMode::R3 => rb::REALTIME_R3_OPTIONS, RbMode::R3Short => rb::REALTIME_R3_SHORT_OPTIONS, RbMode::R2 => rb::REALTIME_R2_OPTIONS }
+    }
+    pub fn name(self) -> &'static str {
+        match self { RbMode::R3 => "R3", RbMode::R3Short => "R3 short", RbMode::R2 => "R2" }
+    }
+}
+
 pub struct TimestretechStage {
     rb:              RbHandle,
     channels:        usize,
@@ -46,6 +66,7 @@ pub struct TimestretechStage {
     // Deinterleaved output scratch buffers (one per channel).
     out_bufs:        Vec<Vec<f32>>,
     out_ptrs:        Vec<*mut f32>,
+    mode:            RbMode,
 }
 
 // SAFETY: same argument as RbHandle above; all raw pointers point into
@@ -54,14 +75,17 @@ unsafe impl Send for TimestretechStage {}
 
 impl TimestretechStage {
     /// Create with the R3 (Finer) engine for maximum quality.
-    pub fn new(sample_rate: u32, channels: u8) -> Self {
+    pub fn new(sample_rate: u32, channels: u8) -> Self { Self::with_mode(sample_rate, channels, RbMode::R3) }
+
+    /// R3, R3 with the short window, or R2.
+    pub fn with_mode(sample_rate: u32, channels: u8, mode: RbMode) -> Self {
         let ch = channels as usize;
 
         let state = unsafe {
             rb::rubberband_new(
                 sample_rate,
                 channels as u32,
-                rb::REALTIME_R3_OPTIONS,
+                mode.options(),
                 1.0, // time ratio  (1.0 = unchanged)
                 1.0, // pitch scale (1.0 = unchanged)
             )
@@ -73,7 +97,7 @@ impl TimestretechStage {
         }
 
         let latency = unsafe { rb::rubberband_get_latency(state) };
-        log::info!("Rubber Band R3 engine initialised — latency: {latency} frames");
+        log::info!("Rubber Band {} engine initialised — latency: {latency} frames", mode.name());
 
         let in_bufs:  Vec<Vec<f32>> = vec![vec![0.0f32; BLOCK_FRAMES]; ch];
         let out_bufs: Vec<Vec<f32>> = vec![vec![0.0f32; BLOCK_FRAMES]; ch];
@@ -91,6 +115,7 @@ impl TimestretechStage {
             in_ptrs,
             out_bufs,
             out_ptrs,
+            mode,
         }
     }
 
@@ -160,6 +185,10 @@ impl TimestretechStage {
             self.trim_pending = rb::rubberband_get_start_delay(self.rb.state) as usize;
         }
     }
+}
+
+impl TimestretechStage {
+    pub fn mode(&self) -> RbMode { self.mode }
 }
 
 impl PipelineStage for TimestretechStage {

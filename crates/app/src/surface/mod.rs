@@ -34,6 +34,7 @@ use std::time::Duration;
 /// Built-in surface definitions, compiled in.
 pub const PRESETS: &[(&str, &str)] = &[
     ("dj2go", include_str!("../../surfaces/dj2go.toml")),
+    ("s2",    include_str!("../../surfaces/s2.toml")),
 ];
 
 /// Deck state the surfaces mirror on their LEDs.  `DeckApp` stores a fresh
@@ -59,6 +60,9 @@ pub mod bit {
     pub const KEY_LOCK: u32 = 1 << 6;
     pub const VINYL:    u32 = 1 << 7;
     pub const LINKED:   u32 = 1 << 8;
+    /// A list is on the screen (BROWSE, TAG LIST, SOURCE, HISTORY): for the
+    /// deck picker, which must know when the picked deck's browser closes.
+    pub const BROWSING: u32 = 1 << 9;
     /// Hot cue slot `n` is set: `HOT_CUE0 << n`.
     pub const HOT_CUE0: u32 = 1 << 16;
 }
@@ -104,11 +108,29 @@ impl Indicators {
     }
 }
 
-/// 2 Hz square wave shared by every blinking LED, so they blink together.
-pub fn blink_phase() -> bool {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let t = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
-    (t / 250).is_multiple_of(2)
+/// 2 Hz square wave shared by every blinking LED, so they blink together:
+/// timed by the wall clock, not the process's start, so two decks (two
+/// processes on one controller, through `forward` or opendeck-hub) blink
+/// in step instead of each on its own beat.
+pub fn blink_phase() -> bool { blink_phase_at(opendeck_types::time::SystemTime::now()) }
+
+fn blink_phase_at(t: opendeck_types::time::SystemTime) -> bool {
+    let ms = t.duration_since(opendeck_types::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    (ms / 250).is_multiple_of(2)
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use opendeck_types::time::{UNIX_EPOCH, SystemTime};
+    use std::time::Duration;
+    /// The same instant gives the same phase in any process: on for the
+    /// first 250 ms of each half second, off for the second.
+    #[test]
+    fn two_processes_blink_in_step() {
+        let at = |ms: u64| super::blink_phase_at(UNIX_EPOCH + Duration::from_millis(ms));
+        assert!(at(1_000_000) && at(1_000_249) && !at(1_000_250) && !at(1_000_499) && at(1_000_500));
+        let _ = SystemTime::now();
+    }
 }
 
 /// Load the presets, then the user's file over them.  `explicit` is
@@ -117,9 +139,10 @@ pub fn blink_phase() -> bool {
 /// reported and skipped — the presets still work.
 pub fn load(explicit: Option<&Path>) -> SurfaceFile {
     let mut file = SurfaceFile::default();
+    let mut presets = SurfaceFile::default();
     for (name, text) in PRESETS {
         match SurfaceFile::parse(text) {
-            Ok(f) => file.merge(f),
+            Ok(f) => { presets.merge(f.clone()); file.merge(f) }
             Err(e) => log::error!("surface preset {name}: {e}"),   // a build bug, caught by tests
         }
     }
@@ -136,6 +159,7 @@ pub fn load(explicit: Option<&Path>) -> SurfaceFile {
             Err(e) => log::error!("controllers: cannot read {}: {e}", p.display()),
         }
     }
+    file.resolve_like_with(&presets);
     file
 }
 
@@ -215,23 +239,23 @@ mod tests {
         std::fs::write(&user, pad).unwrap();
         let f = load(Some(&user));
         let names: Vec<&str> = f.surface.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["dj2go", "pad"]);
+        assert_eq!(names, ["dj2go", "s2", "pad"]);
 
         let mine = "[[surface]]\nname = \"dj2go\"\n[surface.midi]\nport = \"My DJ2Go\"\n\
                     [[surface.button]]\nnote = 2\naction = \"cue\"\n";
         std::fs::write(&user, mine).unwrap();
         let f = load(Some(&user));
-        assert_eq!(f.surface.len(), 1, "replaced, not added");
+        assert_eq!(f.surface.len(), PRESETS.len(), "replaced, not added");
         assert_eq!(f.surface[0].midi.as_ref().unwrap().port, "My DJ2Go");
         assert_eq!(f.surface[0].button.len(), 1);
 
         std::fs::write(&user, "[[surface]]\nname = \"broken\"\n").unwrap();
         let f = load(Some(&user));
-        assert_eq!(f.surface.len(), 1, "the preset still works");
+        assert_eq!(f.surface.len(), PRESETS.len(), "the presets still work");
         assert_eq!(f.surface[0].midi.as_ref().unwrap().port, "DJ2Go");
 
         let f = load(Some(&dir.path().join("missing.toml")));
-        assert_eq!(f.surface.len(), 1, "a missing file: just the presets");
+        assert_eq!(f.surface.len(), PRESETS.len(), "a missing file: just the presets");
     }
 
     #[test]

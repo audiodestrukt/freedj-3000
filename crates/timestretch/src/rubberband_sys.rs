@@ -22,6 +22,7 @@ pub const OPTION_THREADING_NEVER:         c_int = 0x00010000;
 pub const OPTION_PITCH_HIGH_CONSISTENCY:  c_int = 0x04000000;
 pub const OPTION_CHANNELS_TOGETHER:       c_int = 0x10000000;
 pub const OPTION_ENGINE_FINER:            c_int = 0x20000000; // R3 engine
+pub const OPTION_WINDOW_SHORT:            c_int = 0x00100000;
 
 /// Default high-quality real-time options for key-lock use.
 pub const REALTIME_R3_OPTIONS: c_int =
@@ -32,6 +33,17 @@ pub const REALTIME_R3_OPTIONS: c_int =
     | OPTION_PITCH_HIGH_CONSISTENCY
     | OPTION_CHANNELS_TOGETHER
     | OPTION_ENGINE_FINER;
+
+/// The same without the R3 flag: Rubber Band's R2 ("Faster") engine, the
+/// one its own docs recommend for real-time on modest CPUs.  Several times
+/// cheaper than R3; still a phase vocoder (no splices), so beats keep their
+/// place.
+pub const REALTIME_R2_OPTIONS: c_int = REALTIME_R3_OPTIONS & !OPTION_ENGINE_FINER;
+
+/// R3 with its short window: R3 without its longest analysis band, about
+/// half the cost (measured: 2.15x cheaper on a desktop), lower latency.
+/// What makes R3 fit a handheld's core.
+pub const REALTIME_R3_SHORT_OPTIONS: c_int = REALTIME_R3_OPTIONS | OPTION_WINDOW_SHORT;
 
 // ── Extern declarations ─────────────────────────────────────────────────────
 

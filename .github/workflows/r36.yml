@@ -1,7 +1,9 @@
 name: R36 handhelds
 
 # The RK3326 handhelds (R36S, R36 Ultra and kin): the port zip
-# (deploy/r36/README.md), built against glibc 2.31 and smoke-tested under
+# (deploy/r36/README.md), and from the same binary the TrimUI zip (Brick,
+# Brick Pro, Smart Pro: deploy/trimui/README.md), built against glibc 2.31
+# and smoke-tested under
 # qemu: the aarch64 binary must load a track, play it with key lock and draw
 # a frame on SDL, or nothing is published.
 #
@@ -22,6 +24,7 @@ on:
     branches: [main]
     paths:
       - deploy/r36/**
+      - deploy/trimui/**
       - deploy/pi/cross/**
       - crates/app/src/sdl_backend.rs
       - crates/app/src/gamepad.rs
@@ -65,11 +68,20 @@ jobs:
           deploy/r36/package.sh
           mkdir -p dist
           mv target/r36/opendeck-r36.zip "dist/OpenDeck-$VERSION-r36.zip"
+          deploy/trimui/package.sh
+          unzip -l target/trimui/opendeck-trimui.zip | grep -q 'Apps/OpenDeck/config.json'
+          mv target/trimui/opendeck-trimui.zip "dist/OpenDeck-$VERSION-trimui.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: OpenDeck-${{ env.VERSION }}-r36
           path: dist/OpenDeck-*-r36.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenDeck-${{ env.VERSION }}-trimui
+          path: dist/OpenDeck-*-trimui.zip
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4

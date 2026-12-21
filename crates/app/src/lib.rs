@@ -26,6 +26,7 @@ mod browser;
 mod dbsession;
 mod framehost;
 mod gamepad;
+mod evdev_keys;
 mod follow;
 pub mod chrome;
 mod cpumeter;
@@ -813,6 +814,16 @@ struct DeckApp {
 
     // Second beat grid — tempo controlled by Deck B on the MIDI controller.
     fader_speed:  Arc<AtomicU32>,  // f32 bits; pitch-fader speed (no jog nudge)
+    /// The tempo slider's own position (0 = top), apart from the tempo: a
+    /// synced deck ignores its slider, as a CDJ does, so the two part while
+    /// SYNC has the tempo, and after it until the slider is picked up.
+    fader_pos:    f32,
+    /// SYNC was on (and we not master) at the last look: see `sync_edge`.
+    fader_was_synced: bool,
+    /// SYNC let go with the slider elsewhere: the tempo holds until the
+    /// slider passes it (the CDJ's pickup).  The slider's last tempo, to see
+    /// it cross.
+    fader_pickup: Option<f32>,
     beat2_bpm:    Arc<AtomicU32>,  // f32 bits; BPM of the second grid
     beat2_player: Arc<AtomicU32>, // player number of the last Link beat sender
     beat2_bib:    Arc<AtomicU32>, // external deck's beat within its bar (1-4, 0=unknown)
@@ -843,6 +854,9 @@ struct DeckApp {
     slip:              bool,
     zoom_level:        usize,     // index into ZOOM_LEVELS
     zoom_grid_mode:    bool,
+    /// A browse knob shared by several decks points at this one (`deck_pick`):
+    /// the screen is framed.
+    browse_picked:     bool,
     phase_ticks_view:  bool,
     /// Render the full physical faceplate (jog, fader, buttons) around the
     /// screen.  Off by default — the Pi/hardware target runs screen-only.
@@ -1093,6 +1107,10 @@ struct DeckApp {
     /// Last frame laid out a handheld's panel: the layer behind goes there,
     /// not in the WAVEFORM strip as well.
     handheld_panel: bool,
+    /// A multi-layer deck's view of the layer behind (`--flip-view`).
+    flip_view: FlipView,
+    /// This layer's letter in a multi-layer deck (None on its own).
+    layer_letter: Option<char>,
     /// Last-seen audio glitch counters, to log only on change.
     prev_underruns: u64,
     prev_drops:     u64,
@@ -1190,7 +1208,7 @@ fn make_snapshot<'a>(
         quantize:      f.quantize,
         quantize_beats: 1.0, beat_jump_beats: 16.0, reverse: false, slip_reverse: false, playhead_frac: 0.5,
         slip_shadow:   f.slip_shadow,
-        playing, speed, fader_speed,
+        playing, speed, fader_speed, fader_drawn: None,
         key_lock:      f.key_lock,
         jog_vinyl:     f.jog_vinyl,
         remain_mode:   f.remain_mode,
@@ -1270,6 +1288,7 @@ impl DeckApp {
         indicators:   Arc<surface::Indicators>,
         settings:     settings::Settings,
     ) -> Self {
+        let fader_pos0 = input::speed_to_fader(f32::from_bits(fader_speed.load(Ordering::Relaxed)), settings.tempo_range);
         let mut browser = Browser::new(browse_root.as_deref().unwrap_or(&path), std::sync::Arc::clone(&link));
         // A music folder named for this deck (the handhelds' launcher names
         // one) is the source from the start: the pad has no SOURCE button
@@ -1285,6 +1304,13 @@ impl DeckApp {
             let _gain = audio::GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             audio::set_output_gain_db(settings.output_gain_db);
         }
+        // OUTPUT LATENCY is kept per output: this deck's, or the env var's
+        // for an output with nothing saved yet.
+        let mut settings = settings;
+        settings.out_device = audio.stats.out_name();
+        settings.latency_default_ms = audio::extra_output_latency_ms() as f32;
+        audio.stats.set_extra_latency_ms(settings.latency_ms() as f64);
+        log::info!("audio: OUTPUT LATENCY {:+.0} ms for {:?}", settings.latency_ms(), settings.out_device);
         let full_deck = settings.full_deck;
         let cue_point = std::env::var("OPENDECK_CUE").ok().and_then(|v| v.parse::<f64>().ok())
             .map(|secs| (secs * audio.sample_rate as f64 * audio.channels as f64) as u64).unwrap_or(0);
@@ -1316,10 +1342,10 @@ impl DeckApp {
         }
         let track_tags = audio.tags.clone();
         // A grid corrected by hand on an earlier run wins over the analysis.
-        let grids = grids::GridStore::open();
+        let mut grids = grids::GridStore::open();
         let grid_orig = beat_grid.clone();
-        let beat_grid = match grids.get(&path.to_string_lossy()) {
-            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g.clone()) }
+        let beat_grid = match grids.get(&path.to_string_lossy(), audio.sample_rate) {
+            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g) }
             None => beat_grid,
         };
         link_grid.store(Arc::new(beat_grid.clone()));
@@ -1363,6 +1389,9 @@ impl DeckApp {
             dvs_last_speed:    0.0,
             dvs_fader_before:  1.0,
             dvs_jumps:         (0, 0),
+            fader_pos:        fader_pos0,
+            fader_was_synced: false,
+            fader_pickup:     None,
             fader_speed,
             beat2_bpm,
             beat2_player,
@@ -1386,6 +1415,7 @@ impl DeckApp {
             slip:              false,
             zoom_level:        ZOOM_DEFAULT,
             zoom_grid_mode:    std::env::var("OPENDECK_GRID_ADJUST").map(|v| v == "1").unwrap_or(false),   // dev: start in GRID ADJUST
+            browse_picked:     false,
             // Dev: OPENDECK_PHASE_VIEW=ticks starts in the alignment view (for captures).
             phase_ticks_view:  std::env::var("OPENDECK_PHASE_VIEW").map(|v| v == "ticks").unwrap_or(false),
             // The full deck (jog, keys, fader around the screen): the DECK
@@ -1502,6 +1532,8 @@ impl DeckApp {
             link_peer_cols: None,
             link_peer_clock: None,
             handheld_panel: false,
+            flip_view:      FlipView::Meter,
+            layer_letter:   None,
             flip_requested: None,
         }
     }
@@ -1548,10 +1580,18 @@ impl DeckApp {
                 // `delta` is tempo: +0.01 = 1 % faster.  The fader runs the
                 // other way (down = faster, 9897300), so the step is
                 // subtracted from its position.
-                let range = self.settings.tempo_range;
-                let step = delta / (2.0 * range);
-                let f = input::speed_to_fader(f32::from_bits(self.fader_speed.load(Ordering::Relaxed)), range);
-                self.apply(Event::Deck(ControlEvent::TempoFader { position: f - step }));
+                // It moves the tempo from where it is (not from the slider,
+                // which SYNC leaves behind), within the range; ignored while
+                // synced, as the slider is.
+                self.sync_edge();
+                if self.fader_synced() { log::debug!("tempo nudge ignored: SYNC has the tempo"); }
+                else {
+                    let range = self.settings.tempo_range;
+                    let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
+                    let s = (tempo + delta).clamp(1.0 - range, 1.0 + range);
+                    if self.fader_pickup.is_none() { self.fader_pos = input::speed_to_fader(s, range); }
+                    self.set_tempo(s);
+                }
             }
             Event::Deck(ControlEvent::JogModeToggle) => {
                 self.settings.jog_vinyl = !self.settings.jog_vinyl;
@@ -1866,11 +1906,27 @@ impl DeckApp {
                 self.transport.searched();   // no longer sitting on the cue
             }
             Event::Deck(ControlEvent::TempoFader { position }) => {
+                self.sync_edge();
+                self.fader_pos = position.clamp(0.0, 1.0);
                 let s = input::fader_to_speed(position, self.settings.tempo_range);
-                self.fader_speed.store(s.to_bits(), Ordering::Relaxed);
-                self.audio.speed_store(s);
-                // debug: host automation moves the fader every few ms.
-                log::debug!("tempo {:+.2}%", (s - 1.0) * 100.0);
+                if self.fader_synced() {
+                    // SYNC has the tempo: the slider moves, the tempo doesn't.
+                    log::debug!("tempo slider {:+.2}% ignored: SYNC has the tempo", (s - 1.0) * 100.0);
+                } else if let Some(last) = self.fader_pickup {
+                    // A tempo SYNC left past the slider's range is picked up at
+                    // the slider's end nearest it (it can never pass it).
+                    let r = self.settings.tempo_range;
+                    let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed)).clamp(1.0 - r, 1.0 + r);
+                    if (last - tempo) * (s - tempo) <= 0.0 || (s - tempo).abs() < 0.0005 {
+                        self.fader_pickup = None;
+                        log::info!("tempo slider picked up at {:+.2}%", (s - 1.0) * 100.0);
+                        self.set_tempo(s);
+                    } else {
+                        self.fader_pickup = Some(s);
+                    }
+                } else {
+                    self.set_tempo(s);
+                }
             }
             Event::Deck(ControlEvent::KeyShift { semitones }) => {
                 // KEY SHIFT: the key moves, the tempo does not (CDJ-3000:
@@ -2013,10 +2069,15 @@ impl DeckApp {
             }
             Event::Ui(UiEvent::CycleSetting(setting)) => self.cycle_setting(setting),
             Event::Ui(UiEvent::TrackSearch { next }) => self.track_search(next),
-            Event::Ui(UiEvent::MenuTap(i)) => {
+            Event::Ui(UiEvent::MenuTap(i, dir)) => {
                 if i < settings::MENU.len() {
                     self.menu_cursor = i;
-                    self.cycle_setting(settings::MENU[i].0);
+                    self.step_setting(settings::MENU[i].0, dir);
+                }
+            }
+            Event::Ui(UiEvent::MenuStep(dir)) => {
+                if self.screen_mode == ScreenMode::Menu && !self.about {
+                    self.step_setting(settings::MENU[self.menu_cursor].0, dir);
                 }
             }
             Event::Ui(UiEvent::TagTrack) => {
@@ -2127,6 +2188,7 @@ impl DeckApp {
             }
             Event::Deck(other) => log::info!("unhandled deck event {other:?}"),
 
+            Event::Ui(UiEvent::FlipOther) => { self.flip_requested = Some(Flip::Other); self.request_redraw(); }
             Event::Ui(UiEvent::TimeMode) => {
                 self.remain_mode = !self.remain_mode;
                 log::info!("time display → {}", if self.remain_mode { "REMAIN" } else { "TIME" });
@@ -2248,6 +2310,7 @@ impl DeckApp {
             }
             Event::Ui(UiEvent::PanelKey { key, pressed }) => self.panel_key(key, pressed),
             Event::Ui(UiEvent::PanelTouch { x, y, down }) => self.panel_touch.push((x, y, down)),
+            Event::Ui(UiEvent::BrowsePicked(on)) => self.browse_picked = on,
             Event::Ui(UiEvent::ShowBrowse(on)) => {
                 if let Some(m) = nav::follow_browse_level(self.screen_mode, on) {
                     if m == ScreenMode::Browse { self.browser.refresh(); }
@@ -2438,9 +2501,49 @@ impl DeckApp {
         self.link_grid.store(Arc::new(self.beat_grid.clone()));
         self.serve_deck_grid();
         if let Some(g) = &self.beat_grid {
-            self.grids.set(&self.path.to_string_lossy(), g);
+            self.grids.set(&self.path.to_string_lossy(), g, self.audio.sample_rate);
             log::info!("grid: anchor {} frames, downbeat offset {}", g.anchor_sample, g.downbeat_offset);
         }
+    }
+
+    /// The tempo, from the slider or a tempo key (not SYNC, which writes
+    /// `fader_speed` from the Link thread).
+    fn set_tempo(&mut self, s: f32) {
+        self.fader_speed.store(s.to_bits(), Ordering::Relaxed);
+        self.audio.speed_store(s);
+        // debug: host automation moves the fader every few ms.
+        log::debug!("tempo {:+.2}%", (s - 1.0) * 100.0);
+    }
+
+    /// SYNC has this deck's tempo: on, and following (not master).
+    fn fader_synced(&self) -> bool {
+        self.link.sync.load(Ordering::Relaxed) && !self.link.master.load(Ordering::Relaxed)
+    }
+
+    /// SYNC taking or letting go of the tempo, however it happened (the
+    /// key, DVS, a handoff).  Taking it, the slider stays where it is; letting
+    /// go, the tempo SYNC left holds and the slider must pass it first.
+    fn sync_edge(&mut self) {
+        let synced = self.fader_synced();
+        if synced == self.fader_was_synced { return; }
+        self.fader_was_synced = synced;
+        let range = self.settings.tempo_range;
+        if synced {
+            self.fader_pickup = None;
+        } else {
+            let tempo = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
+            let slider = input::fader_to_speed(self.fader_pos, range);
+            self.fader_pickup = ((slider - tempo).abs() >= 0.0005).then_some(slider);
+            if self.fader_pickup.is_some() {
+                log::info!("SYNC off: tempo holds at {:+.2}% until the slider ({:+.2}%) passes it", (tempo - 1.0) * 100.0, (slider - 1.0) * 100.0);
+            }
+        }
+    }
+
+    /// Where the screen draws the slider: its own place while it and the
+    /// tempo are apart, else at the tempo.
+    fn fader_drawn(&self) -> Option<f32> {
+        (self.fader_was_synced || self.fader_pickup.is_some()).then_some(self.fader_pos)
     }
 
     fn samples_per_beat(&self) -> Option<f64> {
@@ -3279,6 +3382,12 @@ impl DeckApp {
 
     /// MENU → DVS: open the interface's input when DVS is on (the first
     /// time on iOS, the microphone permission prompt), close it when OFF.
+    /// MENU → OUTPUT LATENCY: counted from the processor's next block, so a
+    /// synced deck slides to the new spot by itself (SYNC's phase loop).
+    fn apply_output_latency(&mut self) {
+        self.audio.stats.set_extra_latency_ms(self.settings.latency_ms() as f64);
+    }
+
     fn apply_dvs(&mut self) {
         let mode = self.settings.dvs;
         self.audio.dvs.set_mode(mode);
@@ -3291,7 +3400,7 @@ impl DeckApp {
         if !self.dvs_device { return; }
         if self.dvs_input.is_none() {
             os::audio_session_input(true);
-            match dvs::DvsInput::open(Arc::clone(&self.audio.dvs)) {
+            match dvs::DvsInput::open(Arc::clone(&self.audio.dvs), self.layer_letter) {
                 Ok(i) => { log::info!("dvs: {:?} on {}", mode, i.device); self.dvs_input = Some(i); }
                 Err(e) => log::warn!("dvs: no input: {e:#}"),
             }
@@ -3337,13 +3446,22 @@ impl DeckApp {
         self.dvs_was_driving = driving;
     }
 
-    /// Step a MENU setting and apply whatever it controls at runtime.
-    fn cycle_setting(&mut self, s: settings::Setting) {
+    /// Step a MENU setting on and apply whatever it controls at runtime.
+    fn cycle_setting(&mut self, s: settings::Setting) { self.step_setting(s, 1) }
+
+    /// Step a MENU setting `dir` (±1) and apply whatever it controls at
+    /// runtime.
+    fn step_setting(&mut self, s: settings::Setting, dir: i32) {
         // ABOUT is a screen, not a value: the row opens it, BACK closes it.
         if s == settings::Setting::About { self.about = true; log::info!("screen → ABOUT"); return; }
         let old_range = self.settings.tempo_range;
-        self.settings.cycle(s, 1);
-        if s == settings::Setting::TempoRange {
+        self.settings.cycle(s, dir);
+        if s == settings::Setting::TempoRange && self.fader_drawn().is_some() {
+            // The slider is apart from the tempo (SYNC has it, or waits for
+            // pickup): the tempo stays; the slider's tempo is the new range's.
+            if self.fader_pickup.is_some() { self.fader_pickup = Some(input::fader_to_speed(self.fader_pos, self.settings.tempo_range)); }
+            log::info!("tempo range {}: tempo kept (SYNC / pickup)", settings::Settings::range_label(self.settings.tempo_range));
+        } else if s == settings::Setting::TempoRange {
             // The fader stays put; the tempo follows the new range.
             let speed = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
             let speed = input::speed_after_range_change(speed, old_range, self.settings.tempo_range);
@@ -3355,6 +3473,7 @@ impl DeckApp {
         if s == settings::Setting::DeckView { self.apply_deck_view(); }
         if s == settings::Setting::WaveColor { self.apply_wave_color(); }
         if s == settings::Setting::OutputGain { audio::set_output_gain_db(self.settings.output_gain_db); }
+        if s == settings::Setting::OutputLatency { self.apply_output_latency(); }
         if s == settings::Setting::Dvs { self.apply_dvs(); }
         if s == settings::Setting::Stems {
             // On: look for the loaded track's stems now.  Off: drop them,
@@ -3927,8 +4046,8 @@ impl DeckApp {
         self.stem_wave_key = None;
         self.waveform     = p.waveform;
         self.grid_orig    = p.beat_grid.clone();
-        self.beat_grid    = match self.grids.get(&self.path.to_string_lossy()) {
-            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g.clone()) }
+        self.beat_grid    = match self.grids.get(&self.path.to_string_lossy(), deck_sr) {
+            Some(g) => { log::info!("grid: hand-adjusted (grids.json)"); Some(g) }
             None => p.beat_grid,
         };
         // Keep the ProDJ Link sender's grid in step with the loaded track, so
@@ -3998,6 +4117,9 @@ impl DeckApp {
                 ArrowUp             => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: -1 })),
                 Enter | NumpadEnter => Some(Event::Deck(ControlEvent::Load)),
                 Backspace           => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Backspace))),
+                // The pad's left / right (BACK / LOAD in a list) as before.
+                ArrowLeft           => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Backspace))),
+                ArrowRight          => Some(Event::Deck(ControlEvent::Load)),
                 // Esc leaves SEARCH: the SEARCH key's toggle on the CDJ skin.
                 Escape if self.settings.skin == settings::Skin::Cdj3000 => Some(Event::Ui(UiEvent::Search(input::SearchEdit::Open))),
                 Escape              => Some(Event::Deck(ControlEvent::Back)),
@@ -4024,6 +4146,13 @@ impl DeckApp {
             let ev = match code {
                 ArrowDown           => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: 1 })),
                 ArrowUp             => Some(Event::Deck(ControlEvent::BrowseEncoderDelta { delta: -1 })),
+                // In MENU left / right step the highlighted value back / on
+                // (OUTPUT LATENCY by ear); in the other lists they are BACK
+                // and LOAD, as the handhelds' D-pad was.
+                ArrowLeft  if self.screen_mode == ScreenMode::Menu => Some(Event::Ui(UiEvent::MenuStep(-1))),
+                ArrowRight if self.screen_mode == ScreenMode::Menu => Some(Event::Ui(UiEvent::MenuStep(1))),
+                ArrowLeft           => Some(Event::Deck(ControlEvent::Back)),
+                ArrowRight          => Some(Event::Deck(ControlEvent::Load)),
                 Enter | NumpadEnter => Some(Event::Deck(ControlEvent::Load)),
                 Backspace           => Some(Event::Deck(ControlEvent::Back)),
                 KeyG                => Some(Event::Ui(UiEvent::TagTrack)),
@@ -4054,6 +4183,12 @@ impl DeckApp {
             Digit0 | Numpad0       => Some(Event::Deck(ControlEvent::TempoFader { position: 0.5 })),
             KeyK => Some(Event::Deck(ControlEvent::KeyLockToggle)),
             KeyV => Some(Event::Deck(ControlEvent::JogModeToggle)),
+            // Loops (the faceplate's LOOP IN / OUT / RELOOP/EXIT and a
+            // 4-beat loop), for a keyboard and a handheld with no faceplate.
+            Digit1 => Some(Event::Deck(ControlEvent::LoopIn)),
+            Digit2 => Some(Event::Deck(ControlEvent::LoopOut)),
+            Digit3 => Some(Event::Deck(ControlEvent::Reloop)),
+            Digit4 => Some(Event::Deck(ControlEvent::BeatLoop { beats: 4.0, held: false })),
             // Memory points: N sets one at the cue, [ / ] CALL ◀ / ▶, Delete removes.
             KeyN         => Some(Event::Deck(ControlEvent::MemoryCueSet)),
             BracketLeft  => Some(Event::Deck(ControlEvent::MemoryCueCall { next: false })),
@@ -4518,6 +4653,7 @@ impl DeckApp {
             }
         }
         self.run_script();
+        self.sync_edge();
         self.browser.save_if_moved();
         self.dvs_tick();
         let frame_start = Instant::now();
@@ -4688,7 +4824,7 @@ impl DeckApp {
         let flags = UiFlags {
             key_lock: self.key_lock, jog_vinyl: self.settings.jog_vinyl, remain_mode: self.remain_mode, auto_cue: self.auto_cue, slip: self.slip,
             sync: self.link.sync.load(Ordering::Relaxed), master: self.link.master.load(Ordering::Relaxed), zoom_grid_mode: self.zoom_grid_mode,
-            grid_edited: self.grids.get(&self.path.to_string_lossy()).is_some(),
+            grid_edited: self.grids.contains(&self.path.to_string_lossy()),
             cue_set: self.cue_set,
             sync_offset: f32::from_bits(self.link.sync_offset.load(Ordering::Relaxed)),
             source_link: self.browser.on_link(), phase_ticks_view: self.phase_ticks_view,
@@ -4716,11 +4852,16 @@ impl DeckApp {
         };
         // The other deck for a handheld's panel (laid out last frame): the
         // dual deck's layer behind, handed in, else a Link player's.
-        let peer_deck = if self.handheld_panel { self.peer_deck.take().or_else(|| self.link_peer()) } else { self.peer_deck = None; None };
+        let peer_deck = if self.handheld_panel { self.peer_deck.take().or_else(|| self.link_peer()) }
+                        else if self.split_wanted() { self.peer_deck.take() }
+                        else { self.peer_deck = None; None };
+        // This layer as its own half of the two-waveform view shows it.
+        let own_peer = self.layer_letter.filter(|_| peer_deck.is_some() && self.split_wanted()).map(|me| (me, self.as_peer(me)));
         let _t_snap = Instant::now();
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
         snap.cols_visible = Self::cols_for(self.settings.skin, self.zoom_level);
+        snap.fader_drawn  = self.fader_drawn();
         fill_deck_settings(&mut snap, &self.settings, self.reverse, self.slip_reversing);
         snap.phrases      = &self.phrases;
         snap.divisions    = self.settings.divisions;
@@ -4789,7 +4930,7 @@ impl DeckApp {
         let cdj_face = cdj.then(|| {
             if cdjface::bare_screen() {
                 // A handheld's taller panel: the screen on top, readouts below.
-                (cdj3000::handheld_split(win).map_or_else(|| fit_contain(cdjface::SCREEN_ASPECT, win), |(s, _)| s), None)
+                (cdj3000::handheld_layout(win).map_or_else(|| fit_contain(cdjface::SCREEN_ASPECT, win), |(s, _)| s), None)
             } else if chrome {
                 let b = if cfg!(any(target_os = "ios", target_os = "android")) { win } else { fit_contain(cdjface::DECK_ASPECT, win) };
                 let (s, f) = cdjface::deck_layout(b);
@@ -4813,8 +4954,24 @@ impl DeckApp {
         let lay  = screen::layout(screen_rect);
         if cdj && self.frame_count == 0 { cdj3000::panel_from_env(&self.egui_ctx); }
         // A touch panel or GRID ADJUST's key row shrinks the waveform field.
-        let lay3k = cdj.then(|| cdj3000::layout(screen_rect,
-            cdj3000::panel(&self.egui_ctx) != cdj3000::Panel::None || self.zoom_grid_mode));
+        let panel_open = cdj && (cdj3000::panel(&self.egui_ctx) != cdj3000::Panel::None || self.zoom_grid_mode);
+        let mut lay3k = cdj.then(|| cdj3000::layout(screen_rect, panel_open));
+        // A multi-layer deck's two-waveform view (--flip-view waveforms):
+        // the playback screen only, and not while a touch panel needs the
+        // field (it is the unit's screen then, the other deck in its strip).
+        // A handheld's taller panel: the rect under the screen.  The two
+        // halves take it when they are shown, else the other deck's panel.
+        let below = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_layout(win)).flatten().map(|(_, below)| below);
+        let split = (!panel_open && matches!(self.screen_mode, ScreenMode::Playback | ScreenMode::Perform))
+            .then_some(()).and(lay3k.as_mut()).zip(peer_deck.as_ref()).zip(own_peer);
+        let split_other = match split {
+            Some(((l, other), (me, own))) => {
+                let on_top = other.badge.chars().next().is_none_or(|o| me < o);
+                cdj3000::split_layout(l, on_top, own, other.clone(), below.map(|b| b.max.y));
+                l.split.as_ref().map(|sp| sp.other)
+            }
+            None => None,
+        };
         let px   = |r: egui::Rect| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp];
         let perform = self.screen_mode == ScreenMode::Perform;
         // PERFORM shrinks the enlarged waveform to a strip above the pads.
@@ -4834,12 +4991,13 @@ impl DeckApp {
         };
         // A handheld's taller panel: under the screen, the other deck, drawn
         // by the same waveform code as this one, over the same span of time.
-        let handheld = (cdj && cdjface::bare_screen()).then(|| cdj3000::handheld_split(win)).flatten().map(|(_, below)| below);
+        let handheld = below.filter(|_| split_other.is_none());
         self.handheld_panel = handheld.is_some();
         let peer_layout = handheld.map(cdj3000::peer_panel_layout);
         let main_secs = Self::cols_for(self.settings.skin, self.zoom_level) * opendeck_analysis::waveform::HOP_SIZE as f32 / self.audio.sample_rate.max(1) as f32;
-        let peer = match (&peer_layout, &peer_deck) {
-            (Some(l), Some(d)) => Some(peer_frame(d, px(l.wave), px(l.overview), main_secs)),
+        let peer = match (&peer_layout, &peer_deck, &split_other) {
+            (Some(l), Some(d), _) => Some(peer_frame(d, px(l.wave), px(l.overview), main_secs)),
+            (None, Some(d), Some(o)) => Some(peer_frame(d, px(o.wave), px(o.overview), main_secs)),
             _ => None,
         };
         let vp   = renderer::Viewports { wave: px(wave_rect), overview: px(over_rect), dim_played: self.remain_mode, cdj: lay3k.is_some(), light: self.settings.light, peer };
@@ -4896,13 +5054,23 @@ impl DeckApp {
         let face_ref = face.as_ref();
         let phone_ref = phone_layout.as_ref();
         let chrome = &mut self.chrome;
-        self.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(cdj3000::KEEP_BELOW), handheld));
-        let mut output = self.egui_ctx.run(raw, |ctx| match &lay3k {
-            Some(l) => {
-                cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch);
-                if let Some(pl) = &peer_layout { cdj3000::peer_panel(ctx, peer_deck.as_ref(), pl); }
+        self.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new(cdj3000::KEEP_BELOW), below));
+        let picked_frame = self.browse_picked.then(|| lay3k.as_ref().map_or(lay.screen, |l| l.screen));
+        let mut output = self.egui_ctx.run(raw, |ctx| {
+            match &lay3k {
+                Some(l) => {
+                    cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch);
+                    if let Some(pl) = &peer_layout { cdj3000::peer_panel(ctx, peer_deck.as_ref(), pl); }
+                }
+                None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
             }
-            None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
+            // The shared browse knob points here (`deck_pick`): an orange
+            // frame round the screen.
+            if let Some(r) = picked_frame {
+                let w = (r.height() * 0.012).max(3.0);
+                ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("browse-picked")))
+                    .rect_stroke(r.shrink(w / 2.0), 0.0, egui::Stroke::new(w, egui::Color32::from_rgb(0xFF, 0x8C, 0x1A)));
+            }
         });
         perf_accum("egui_run", _t_run.elapsed());
         // LIGHT MODE: mirror the screen's lightness (the shader does the
@@ -4974,7 +5142,7 @@ impl DeckApp {
         let flags = UiFlags {
             key_lock: self.key_lock, jog_vinyl: self.settings.jog_vinyl, remain_mode: self.remain_mode, auto_cue: self.auto_cue, slip: self.slip,
             sync: self.link.sync.load(Ordering::Relaxed), master: self.link.master.load(Ordering::Relaxed), zoom_grid_mode: self.zoom_grid_mode,
-            grid_edited: self.grids.get(&self.path.to_string_lossy()).is_some(),
+            grid_edited: self.grids.contains(&self.path.to_string_lossy()),
             cue_set: self.cue_set,
             sync_offset: f32::from_bits(self.link.sync_offset.load(Ordering::Relaxed)),
             source_link: self.browser.on_link(), phase_ticks_view: self.phase_ticks_view,
@@ -5000,10 +5168,12 @@ impl DeckApp {
             tempo_range: self.settings.tempo_range, quantize: self.settings.quantize,
             slip_shadow,
         };
-        self.indicators.store(surface_bits(&flags, playing, self.transport.cued));
+        let browsing = matches!(self.screen_mode, ScreenMode::Browse | ScreenMode::TagList | ScreenMode::Source | ScreenMode::History);
+        self.indicators.store(surface_bits(&flags, playing, self.transport.cued) | if browsing { surface::bit::BROWSING } else { 0 });
         let ip_line = if self.screen_mode == ScreenMode::Menu { Self::ip_line(&mut self.ip_cache, &self.link) } else { String::new() };
         let mut snap = make_snapshot(&self.path, self.beat_grid.as_ref(), &self.memory_cues, &self.track_tags, &self.audio, flags, pos, playing, speed, fader_speed, beat2_bpm, beat2_phase_beats, beat2_bib_v);
         snap.cols_visible = Self::cols_for(self.settings.skin, self.zoom_level);
+        snap.fader_drawn  = (self.fader_was_synced || self.fader_pickup.is_some()).then_some(self.fader_pos);
         fill_deck_settings(&mut snap, &self.settings, self.reverse, self.slip_reversing);
         snap.phrases      = &self.phrases;
         snap.divisions    = self.settings.divisions;
@@ -5660,6 +5830,9 @@ impl DeckApp {
     }
 
     /// This deck as the other one's panel shows it (`badge` A or B).
+    /// The two-waveform view is this layer's way of showing the one behind.
+    fn split_wanted(&self) -> bool { self.flip_view == FlipView::Waveforms && self.layer_letter.is_some() }
+
     fn as_peer(&self, badge: char) -> snapshot::PeerDeck {
         let sr = self.audio.sample_rate.max(1) as f64;
         let fader = f32::from_bits(self.fader_speed.load(Ordering::Relaxed));
@@ -5869,9 +6042,40 @@ struct DualDeck {
     other:  usize,
 }
 
-/// Where to move the screen: the next layer, the one before, or layer `i`.
+/// How a multi-layer deck shows the layer behind the one in front.
+/// `--flip-view meter|waveforms`, OPENDECK_FLIP_VIEW.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FlipView {
+    /// The main screen, the layer behind in the WAVEFORM view over the
+    /// waveform (the beat meter's slot): as a Link player is shown.
+    #[default]
+    Meter,
+    /// Two waveforms of equal height, each with its overview: the lower
+    /// letter on top, its overview above it, the other's below, so the two
+    /// waveforms meet in the middle.  A flip moves the controls, not the
+    /// waveforms; the deck in front is lit.
+    Waveforms,
+}
+
+impl FlipView {
+    pub fn parse(v: &str) -> Option<FlipView> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "meter" | "beat-meter" | "beatmeter" | "strip" => Some(FlipView::Meter),
+            "waveforms" | "waves" | "equal" | "split" | "two" => Some(FlipView::Waveforms),
+            _ => None,
+        }
+    }
+
+    /// The flag's, else OPENDECK_FLIP_VIEW's, else the meter.
+    fn chosen(flag: Option<FlipView>) -> FlipView {
+        flag.or_else(|| std::env::var("OPENDECK_FLIP_VIEW").ok().as_deref().and_then(FlipView::parse)).unwrap_or_default()
+    }
+}
+
+/// Where to move the screen: the next layer, the one before, layer `i`, or
+/// the one shown behind (the other of the pair on screen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Flip { Next, Back, To(usize) }
+pub(crate) enum Flip { Next, Back, To(usize), Other }
 
 impl DualDeck {
     fn new(decks: Vec<DeckApp>) -> DualDeck {
@@ -5964,6 +6168,19 @@ impl DualDeck {
     fn feed_peer(&mut self) {
         let behind = letter(self.other);
         let (front, back) = self.layers();
+        if front.split_wanted() && !front.handheld_panel {
+            // The two-waveform view: the layer behind in the renderer's
+            // second slot, beside this one; not in the meter slot as well.
+            let key = PeerKey::Local(back.path.clone(), back.waveform.len());
+            if front.peer_key.as_ref() != Some(&key) {
+                if let Some(r) = front.renderer.as_mut() { r.set_peer(Some((&back.waveform, back.rb_rgb.clone()))); }
+                front.peer_key = Some(key);
+            }
+            front.peer_deck = Some(back.as_peer(behind));
+            front.local_peer = None;
+            front.peer_playing = back.audio.playing.load(Ordering::Relaxed);
+            return;
+        }
         if front.handheld_panel {
             // Deck flip: a player coming in over Link (plug the cable in
             // and the XDJ appears) takes the panel; with none (or the cable
@@ -6012,11 +6229,17 @@ pub(crate) fn flip_key(code: KeyCode, shift: bool) -> Option<Flip> {
 }
 
 impl DualDeck {
-    fn flip_by(&mut self, f: Flip) {
+    fn flip_by(&mut self, f: Flip) { let to = self.target(f); self.flip_to(to); }
+
+    /// The layer a flip goes to.
+    fn target(&self, f: Flip) -> usize {
+        let n = self.decks.len();
         match f {
-            Flip::Next => self.flip(),
-            Flip::Back => self.flip_back(),
-            Flip::To(i) => self.flip_to(i),
+            Flip::Next => (self.active + 1) % n,
+            Flip::Back => (self.active + n - 1) % n,
+            Flip::To(i) => i,
+            // The one shown with it: back and forth between the pair.
+            Flip::Other => self.other,
         }
     }
 }
@@ -6483,6 +6706,14 @@ pub struct Config {
     /// layer (`--audio-device-b`).  `None` = `--audio-device` /
     /// OPENDECK_AUDIO_DEVICE, else the host's default output.
     pub audio_device: Option<String>,
+    /// The stereo pair it plays out of on a multi-output interface (the
+    /// pair's first channel, 0-based; `--audio-channels-b 3-4` = 2).  None
+    /// = `--audio-channels` / OPENDECK_AUDIO_CHANNELS for layer A or a deck
+    /// on its own, outputs 1-2 for the other layers.
+    pub audio_channels: Option<u16>,
+    /// A multi-layer deck's view of the layer behind (`--flip-view`,
+    /// OPENDECK_FLIP_VIEW); None = the default, [`FlipView::Meter`].
+    pub flip_view: Option<FlipView>,
     /// Which layer of a multi-layer deck this is (0 = A, 1-3 = B-D); None
     /// for a deck on its own.  Layers after A serve no music folder of
     /// their own (A's media server serves every layer's tracks, one server
@@ -6492,6 +6723,21 @@ pub struct Config {
 }
 
 /// What a deck inside a plugin host shares with the plugin.
+/// `OPENDECK_SURFACES`: anything but `off` / `0` / `false` opens them.
+fn surfaces_enabled(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+}
+
+#[cfg(test)]
+mod surfaces_env_tests {
+    #[test]
+    fn opendeck_surfaces_off_opens_none() {
+        assert!(super::surfaces_enabled(None));
+        assert!(super::surfaces_enabled(Some("1")));
+        for v in ["off", "OFF", "0", "false", " no "] { assert!(!super::surfaces_enabled(Some(v)), "{v}"); }
+    }
+}
+
 pub struct PluginHost {
     /// The host's sample rate: the deck runs at it.
     pub sample_rate: u32,
@@ -6557,6 +6803,8 @@ pub fn desktop_main() -> Result<()> {
     let mut more_layers: Vec<PathBuf> = Vec::new();
     let mut audio_b: Option<String> = None;
     let mut player_b: Option<u8> = None;
+    let mut audio_ch_b: Option<Option<u16>> = None;
+    let mut flip_view: Option<FlipView> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--player" => player = Some(args.next().and_then(|v| v.parse().ok()).context("--player needs a number 1-6 (5-6 only on an all-CDJ-3000 network)")?),
@@ -6575,6 +6823,11 @@ pub fn desktop_main() -> Result<()> {
                 args.next().context("--audio-device needs part of a device's name (--list-audio-devices shows them)")?),
             "--deck-b" => deck_b = Some(args.next().context("--deck-b needs the track for the second layer")?.into()),
             "--deck-c" | "--deck-d" => more_layers.push(args.next().with_context(|| format!("{a} needs the track for that layer"))?.into()),
+            "--audio-channels" => std::env::set_var("OPENDECK_AUDIO_CHANNELS",
+                args.next().filter(|v| audio_cpal::parse_pair(v).is_some() || v.trim() == "1-2").context("--audio-channels needs an output pair, e.g. 3-4")?),
+            "--audio-channels-b" => audio_ch_b = Some(args.next().and_then(|v| audio_cpal::parse_pair(&v).map(Some).or((v.trim() == "1-2").then_some(None)))
+                .context("--audio-channels-b needs an output pair, e.g. 3-4")?),
+            "--flip-view" => flip_view = Some(args.next().as_deref().and_then(FlipView::parse).context("--flip-view needs meter or waveforms")?),
             "--audio-device-b" => audio_b = Some(args.next().context("--audio-device-b needs part of a device's name (--list-audio-devices shows them)")?),
             "--player-b" => player_b = Some(args.next().and_then(|v| v.parse().ok()).filter(|n| (1..=6).contains(n)).context("--player-b needs a number 1-6")?),
             "--audio-period" => {
@@ -6612,7 +6865,7 @@ pub fn desktop_main() -> Result<()> {
         // and analysis starved A's audio thread for 25-38 ms at every start
         // otherwise.
         let mut configs = vec![Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root: browse_root.clone(),
-                                        autoplay: false, controllers, host: None, follow, audio_device: None, layer: Some(0) }];
+                                        autoplay: false, controllers, host: None, follow, audio_device: None, audio_channels: None, layer: Some(0), flip_view }];
         for (k, t) in layers.into_iter().enumerate() {
             let i = k + 1;
             // Each layer's Link number: B's as given, else the ones after
@@ -6622,11 +6875,12 @@ pub fn desktop_main() -> Result<()> {
             // The others start paused at their cue, so they don't start together.
             configs.push(Config { track: Some(t), player: p, default_player: i as u8 + 1, deck_channel: i as u8, link_send, browse_root: browse_root.clone(),
                                   autoplay: false, controllers: None, host: None, follow: None,
-                                  audio_device: if i == 1 { audio_b.clone() } else { None }, layer: Some(i as u8) });
+                                  audio_device: if i == 1 { audio_b.clone() } else { None }, audio_channels: if i == 1 { audio_ch_b.flatten() } else { None },
+                                  layer: Some(i as u8), flip_view });
         }
         return run_dual(configs, autoplay);
     }
-    run(Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root, autoplay, controllers, host: None, follow, audio_device: None, layer: None })
+    run(Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root, autoplay, controllers, host: None, follow, audio_device: None, audio_channels: None, layer: None, flip_view })
 }
 
 /// The Link player number to claim (0 = AUTO): the one given, else MENU's,
@@ -6799,7 +7053,8 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
         }
         (None, None) => match network_output(cfg.layer) {
             Some(o) => o?,
-            None => audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device))?,
+            None => audio_cpal::output(cfg.audio_device.clone().or_else(audio_cpal::wanted_device),
+                                       cfg.audio_channels.or_else(|| if cfg.layer.unwrap_or(0) == 0 { audio_cpal::wanted_pair() } else { None }))?,
         },
     };
     if track.is_none() { log::info!("no track given — booting to an empty deck (browse + LOAD to play)"); }
@@ -6936,7 +7191,14 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     let indicators = Arc::new(surface::Indicators::default());
     let deck = if deck_channel == 0 { surface::config::Deck::A } else { surface::config::Deck::B };
     log::info!("controller: deck {deck:?}");
-    surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    // OPENDECK_SURFACES=off: open no controller at all.  For a host that
+    // owns the hardware itself (Overdeck): its decks must not grab the
+    // controller it reads, or one press would play two decks.
+    if surfaces_enabled(std::env::var("OPENDECK_SURFACES").ok().as_deref()) {
+        surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    } else {
+        log::info!("controllers: none (OPENDECK_SURFACES=off: the host owns them)");
+    }
 
     // ── 6. Run the UI event loop ──────────────────────────────────────────────
     let has_track = track.is_some();
@@ -6961,8 +7223,11 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     if let Ok(v) = std::env::var("OPENDECK_DVS") {
         if let Some(m) = dvs::DvsMode::ALL.iter().find(|m| m.label().eq_ignore_ascii_case(&v)) { app.settings.dvs = *m; }
     }
-    app.apply_dvs();
     app.follow = cfg.follow;
+    app.flip_view = FlipView::chosen(cfg.flip_view);
+    app.layer_letter = cfg.layer.map(|l| letter(l as usize));
+    // After the layer is known: DVS picks its input pair by it (B = 3/4).
+    app.apply_dvs();
     if let Some(p) = cfg.follow { log::info!("follow: mirroring Link player {p}"); }
     app.display = cfg.host.as_ref().and_then(|h| h.display.clone());
     if app.display.is_some() { app.faceplate = false; }   // the host shows the screen; its panel has the controls
@@ -7389,6 +7654,71 @@ mod dual_deck_tests {
         assert_eq!(d.flip_requested, Some(Flip::Back));
     }
 
+    /// `--flip-view waveforms`: the layer behind goes in the renderer's
+    /// second slot as the other half of the screen, with its readouts, and
+    /// not in the meter slot too; `meter` (the default) keeps it in the
+    /// WAVEFORM strip and leaves the second slot alone.
+    #[test]
+    fn the_two_waveform_view_shows_the_layer_behind_beside_the_one_in_front() {
+        let mut dual = DualDeck::new(vec![deck_with_wave(8.0), deck_with_wave(8.0)]);
+        for (i, d) in dual.decks.iter_mut().enumerate() { d.flip_view = FlipView::Waveforms; d.layer_letter = Some(letter(i)); }
+        dual.decks[1].beat_grid = Some(BeatGrid::new_constant(0, 125.0));
+        dual.decks[1].send(ControlEvent::PlayPause);
+        dual.decks[1].run(1.0);
+        dual.feed_peer();
+        let a = &dual.decks[0];
+        assert!(a.split_wanted());
+        let d = a.peer_deck.as_ref().expect("the other half is the layer behind");
+        assert_eq!(d.badge, "B");
+        assert!(d.playing && d.playhead_s > 0.6 && d.playhead_s < 1.4, "B heard at {:.2}", d.playhead_s);
+        assert_eq!(d.bpm, Some(125.0));
+        assert_eq!(a.peer_key, Some(PeerKey::Local(dual.decks[1].path.clone(), dual.decks[1].waveform.len())));
+        assert!(a.local_peer.is_none(), "not in the meter slot as well");
+        // Its own half's readouts: A, paused at the start.
+        let own = a.as_peer('A');
+        assert_eq!(own.badge, "A");
+        assert!(!own.playing && own.playhead_s < 0.1);
+
+        // The beat-meter view: the strip, as before.
+        let mut dual = DualDeck::new(vec![deck_with_wave(8.0), deck_with_wave(8.0)]);
+        for (i, d) in dual.decks.iter_mut().enumerate() { d.layer_letter = Some(letter(i)); }
+        assert_eq!(dual.decks[0].flip_view, FlipView::Meter, "the default");
+        dual.feed_peer();
+        assert!(!dual.decks[0].split_wanted());
+        assert!(dual.decks[0].local_peer.is_some(), "in the WAVEFORM strip");
+        assert!(dual.decks[0].peer_deck.is_none() && dual.decks[0].peer_key.is_none(), "the second slot is not used");
+        // A deck on its own never splits, whatever the flag says.
+        let mut solo = deck(4.0);
+        solo.flip_view = FlipView::Waveforms;
+        assert!(!solo.split_wanted());
+    }
+
+    /// A tap on the other deck's half asks for it; a flip to "the other"
+    /// goes to the layer shown, so two taps go back and forth between the
+    /// pair whichever layers they are.
+    #[test]
+    fn a_tap_on_the_other_deck_flips_to_it() {
+        let mut d = deck(4.0);
+        d.apply(Event::Ui(UiEvent::FlipOther));
+        assert_eq!(d.flip_requested, Some(Flip::Other));
+        let mut dual = DualDeck::new(vec![deck(4.0), deck(4.0), deck(4.0), deck(4.0)]);
+        (dual.active, dual.other) = (2, 0);
+        assert_eq!(dual.target(Flip::Other), 0);
+        assert_eq!(dual.target(Flip::Next), 3);
+        assert_eq!(dual.target(Flip::Back), 1);
+        assert_eq!(dual.target(Flip::To(1)), 1);
+        (dual.active, dual.other) = (0, 2);
+        assert_eq!(dual.target(Flip::Other), 2, "and back");
+    }
+
+    #[test]
+    fn the_flip_view_flag() {
+        for v in ["waveforms", "Waveforms", "split", "equal"] { assert_eq!(FlipView::parse(v), Some(FlipView::Waveforms), "{v}"); }
+        for v in ["meter", "beat-meter", "strip"] { assert_eq!(FlipView::parse(v), Some(FlipView::Meter), "{v}"); }
+        assert_eq!(FlipView::parse("sideways"), None);
+        assert_eq!(FlipView::chosen(Some(FlipView::Waveforms)), FlipView::Waveforms, "the flag wins");
+    }
+
     /// A flip to a layer that isn't there (F4 with two) does nothing.
     #[test]
     fn a_flip_to_a_missing_layer_does_nothing() {
@@ -7684,6 +8014,52 @@ mod anlz_grid_tests {
     /// stick's is remembered (plain, not in rekordbox's colour) and the
     /// stick's other cues keep their colours, comments and places; the
     /// stick's files are never written.
+    /// A grid set by hand (SHIFT GRID (CUE)) on a 44.1 kHz card stays on the
+    /// same beat when the deck next runs on a 48 kHz one: grids.json keeps
+    /// seconds, not frames at whatever rate the deck had.
+    #[test]
+    fn a_grid_set_by_hand_stays_on_the_beat_at_another_sample_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("t.wav");
+        super::stream_load_tests::wav(&wav, 48_000, 20.0, 0.0);
+        let store = dir.path().join("grids.json");
+        let load = |d: &mut DeckApp| {
+            let prep = Prep { deck_sr: d.audio.sample_rate, deck_ch: 2, auto_cue: true, auto_cue_level_db: -48.0,
+                              cache_dir: dir.path().join("cache"), link: None, load_gen: Arc::new(AtomicU64::new(0)), gen: 0,
+                              spawn: spawn::threads() };
+            let (tx, rx) = mpsc::channel();
+            DeckApp::prepare_local(prep, wav.clone(), None, &tx).unwrap();
+            drop(tx);
+            let Some(LoadMsg::Ready(p)) = rx.into_iter().next() else { panic!("loaded") };
+            d.apply_prepared(p).unwrap();
+        };
+        let card = |sr: u32| {
+            let mut d = deck_harness::deck_on(AudioHandle::open_test_at(deck_harness::track(1.0), deck_harness::SR, sr).unwrap());
+            d.grids = grids::GridStore::at(store.clone());
+            d
+        };
+        let beat_one = 6.25;   // seconds: where the DJ hears bar 1
+
+        let mut d = card(44_100);
+        assert_eq!(d.audio.sample_rate, 44_100);
+        load(&mut d);
+        d.beat_grid = Some(BeatGrid::new_constant(1_000, 124.0));   // the analysis, a little off
+        d.transport.cue_point = (beat_one * 44_100.0) as u64 * 2;
+        d.apply(Event::Ui(UiEvent::GridAdjust(input::GridAdjust::ShiftCue)));
+        drop(d);
+
+        let mut d = card(48_000);
+        assert_eq!(d.audio.sample_rate, 48_000);
+        load(&mut d);
+        let g = d.beat_grid.clone().expect("the hand-set grid");
+        let at = beat_one * 48_000.0;
+        let beat = g.beat_at_sample(at as u64, 48_000);
+        let off_frames = (beat - beat.round()) * 48_000.0 * 60.0 / g.bpm;
+        assert!(off_frames.abs() <= 1.5, "bar 1 is {off_frames:.1} frames off the beat it was set on");
+        assert_eq!((beat.round() as i64 + g.downbeat_offset as i64).rem_euclid(4), 0, "and it is still beat 1");
+        assert!(d.grids.contains(&wav.to_string_lossy()), "the deck shows the grid as edited");
+    }
+
     #[test]
     fn a_pad_set_over_a_stick_cue_is_remembered_plain() {
         use opendeck_rekordbox::fixtures::{dat_and_ext, pqtz, FxCue};
@@ -7759,7 +8135,7 @@ mod about_tests {
         assert!(d.settings.value(settings::Setting::About).contains(crate::screen::APP_VERSION));
         d.screen_mode = ScreenMode::Menu;
         let before = d.settings.clone();
-        d.apply(Event::Ui(UiEvent::MenuTap(last)));
+        d.apply(Event::Ui(UiEvent::MenuTap(last, 1)));
         assert!(d.about, "ABOUT open");
         assert_eq!(d.settings, before, "no setting changed");
         d.apply(Event::Deck(opendeck_protocol::ControlEvent::Back));
@@ -8162,7 +8538,7 @@ pub extern "C" fn freedj_ios_main() {
         Some(t) => log::info!("track: {}", t.display()),
         None => log::info!("no audio in Documents — booting to an empty deck; add tracks via the Files app"),
     }
-    if let Err(e) = run(Config { track, player, default_player, deck_channel: 0, link_send: true, browse_root: Some(docs), autoplay: false, controllers: None, host: None, follow: None, audio_device: None, layer: None }) {
+    if let Err(e) = run(Config { track, player, default_player, deck_channel: 0, link_send: true, browse_root: Some(docs), autoplay: false, controllers: None, host: None, follow: None, audio_device: None, audio_channels: None, layer: None, flip_view: None }) {
         log::error!("freedj_ios_main: {e:#}");
     }
 }
@@ -8307,7 +8683,9 @@ pub(crate) mod deck_harness {
         );
         // Each test deck its own cues.json: tests run side by side.
         static N: AtomicU64 = AtomicU64::new(0);
-        d.cues = cuestore::CueStore::at(dir.join(format!("cues-{}.json", N.fetch_add(1, Ordering::Relaxed))));
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        d.cues = cuestore::CueStore::at(dir.join(format!("cues-{n}.json")));
+        d.grids = grids::GridStore::at(dir.join(format!("grids-{n}.json")));
         d.tick();
         d
     }
@@ -8317,6 +8695,7 @@ pub(crate) mod deck_harness {
         /// audible position.
         pub fn tick(&mut self) {
             self.jog_idle();
+            self.sync_edge();
             let raw = self.audio.position.load(Ordering::Relaxed);
             let fl = self.audio.in_flight.load(Ordering::Relaxed);
             self.smoothed_pos = self.heard_pos(raw, fl);
@@ -9196,6 +9575,125 @@ mod deck_tests {
         }
     }
 
+    /// The tester's report: SYNC moved the slider with the tempo, so on a
+    /// deck whose range wasn't the master's the slider fought SYNC and the
+    /// deck missed the BPM.  Now, as on a CDJ: a synced deck ignores its
+    /// slider (the screen draws it where it was left), and after SYNC the
+    /// tempo holds until the slider passes it, or reaches its end when SYNC
+    /// left the tempo past the range.
+    #[test]
+    fn a_synced_deck_ignores_its_slider_and_picks_it_up_after() {
+        let mut d = deck(5.0);
+        d.settings.tempo_range = 0.06;
+        d.send(C::TempoFader { position: 0.5 });
+        let tempo = |d: &DeckApp| f32::from_bits(d.fader_speed.load(Ordering::Relaxed));
+        let heard = |d: &DeckApp| f32::from_bits(d.audio.speed.load(Ordering::Relaxed));
+
+        // SYNC on: the master needs +10 %, past this deck's ±6 %.
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        d.fader_speed.store(1.10f32.to_bits(), Ordering::Relaxed);   // as the Link thread writes it
+        d.audio.speed_store(1.10);
+        assert_eq!(d.fader_drawn(), Some(0.5), "the slider stays where it was, not pinned at the end");
+
+        // The slider moves: the tempo doesn't, by any of the slider's routes.
+        d.send(C::TempoFader { position: 0.3 });
+        d.send(C::TempoNudge { delta: 0.01 });
+        d.apply(Event::Ui(UiEvent::CycleSetting(settings::Setting::TempoRange)));   // ±10 %
+        assert_eq!((tempo(&d), heard(&d)), (1.10, 1.10), "SYNC keeps the tempo");
+        assert_eq!(d.fader_drawn(), Some(0.3), "the slider is drawn where the hand left it");
+
+        // SYNC off: the tempo holds where SYNC left it.
+        d.link.sync.store(false, Ordering::Relaxed);
+        d.tick();
+        assert_eq!(tempo(&d), 1.10, "no jump to the slider (+4 %) on SYNC off");
+        d.send(C::TempoFader { position: 0.2 });                        // +6 %: not there yet
+        assert_eq!(tempo(&d), 1.10, "held until picked up");
+        d.send(C::TempoFader { position: 0.0 });                        // the slider's end, +10 %
+        assert!((tempo(&d) - 1.10).abs() < 1e-6 && d.fader_drawn().is_none(), "picked up at the end, which is the held tempo");
+        d.send(C::TempoFader { position: 0.25 });                       // now it's the slider's again
+        assert!((tempo(&d) - 1.05).abs() < 1e-6, "the slider has the tempo: {}", tempo(&d));
+
+        // Pickup by passing: SYNC leaves +2 %, the slider sits at -5 %.
+        d.send(C::TempoFader { position: 0.75 });
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        d.fader_speed.store(1.02f32.to_bits(), Ordering::Relaxed);
+        d.link.sync.store(false, Ordering::Relaxed);
+        d.tick();
+        d.send(C::TempoFader { position: 0.6 });                        // -2 %
+        assert_eq!(tempo(&d), 1.02, "below the held tempo: still held");
+        d.send(C::TempoFader { position: 0.35 });                       // +3 %: passed +2 %
+        assert!((tempo(&d) - 1.03).abs() < 1e-6, "passed it: the slider has the tempo ({})", tempo(&d));
+    }
+
+    /// The tester's video (IMG_1610, macOS, 1.0.2), replayed through the
+    /// Link status listener and SYNC's tempo step.  OpenDeck, player 4, a
+    /// 135.0 BPM track on TEMPO ±16 %, slider at −0.59 %, synced to a
+    /// CDJ-3000 master on WIDE playing a 137.6 BPM track.  The CDJ's slider
+    /// is ridden from −2.5 % to −62.5 %, −100 % and back; in 1.0.2 OpenDeck
+    /// stopped at −16.00 % (113.4 BPM against the master's 72.9) with its
+    /// slider dragged to the end.  Each reading from the video below: the
+    /// deck reaches the master's BPM and its slider stays where it was.
+    #[test]
+    fn the_testers_video_synced_to_a_cdj3000_on_wide() {
+        use opendeck_link::prodj::{ProDjLink, StatusFields, TrackRef};
+        const TRACK: f32 = 135.0;          // OpenDeck's track
+        const MASTERS: f32 = 137.6;        // the CDJ-3000's track
+        let mut d = deck(5.0);
+        d.settings.tempo_range = 0.16;
+        let hand = 0.5 + 0.0059 / 0.32;    // −0.59 % on ±16 %
+        d.send(C::TempoFader { position: hand });
+
+        let mut rx = prodj::StatusRx {
+            link: Arc::clone(&d.link), beat2_player: Arc::new(AtomicU32::new(0)), last: Default::default(),
+        };
+        let cdj = std::net::SocketAddr::from(([192, 168, 1, 20], 50002));
+        let master_at = |pct: f32| ProDjLink::new(1).build_status_cdj3000(&StatusFields {
+            track: Some(TrackRef { player: 1, slot: 3, kind: 1, id: 7 }), serving: false,
+            playing: true, track_loaded: true, master: true, sync: false, on_air: true,
+            pitch: 1.0 + pct / 100.0, bpm: Some(MASTERS), beat: Some(17), beat_in_bar: Some(1),
+            handoff_to: None, counter: 1, sync_counter: 1,
+        }, None);
+        // One pass of the Link thread's SYNC step, then a frame.
+        let follow = |d: &mut DeckApp| {
+            let master = f32::from_bits(d.link.master_bpm.load(Ordering::Relaxed));
+            let got = prodj::follow_master_tempo(master, TRACK, &d.fader_speed, &d.audio.speed, 0.0, false);
+            d.tick();
+            got
+        };
+        let heard_bpm = |d: &DeckApp| TRACK * f32::from_bits(d.audio.speed.load(Ordering::Relaxed));
+        let drawn = |d: &DeckApp| d.fader_drawn().map(|p| (p * 1e4).round() / 1e4);
+        let at_hand = Some(((hand as f32) * 1e4).round() / 1e4);
+
+        d.link.sync.store(true, Ordering::Relaxed);
+        d.tick();
+        // The master's slider as the video shows it (0:06-0:26, 0:33-0:45).
+        for pct in [-2.5, -35.0, -5.0, -20.5, -62.5, -47.6, -47.0, 10.5, -3.0] {
+            rx.on_packet(&master_at(pct), cdj);
+            assert!(follow(&mut d).is_some());
+            let master = MASTERS * (1.0 + pct / 100.0);
+            assert!((heard_bpm(&d) - master).abs() < 0.05,
+                "master at {pct:+}% ({master:.1} BPM): OpenDeck plays {:.1}", heard_bpm(&d));
+            assert_eq!(drawn(&d), at_hand, "the slider stays put with the master at {pct:+}%");
+        }
+
+        // OpenDeck's own slider dragged while synced: the master's BPM holds.
+        let master = heard_bpm(&d);
+        for pos in [0.0, 1.0, 0.3] {
+            d.send(C::TempoFader { position: pos });
+            follow(&mut d);
+            assert!((heard_bpm(&d) - master).abs() < 0.05, "slider at {pos}: {:.1} BPM", heard_bpm(&d));
+            assert_eq!(drawn(&d), Some(pos), "drawn where the hand left it");
+        }
+
+        // The CDJ's slider at −100 % (0:21): it reads 0.0 BPM.  Not followed:
+        // the deck keeps the last tempo rather than grinding to a halt.
+        rx.on_packet(&master_at(-100.0), cdj);
+        assert_eq!(follow(&mut d), None);
+        assert!((heard_bpm(&d) - master).abs() < 0.05, "held at {master:.1}: {:.1}", heard_bpm(&d));
+    }
+
     // ── Loops and SLIP: the paths the tests above don't walk ────────────────
 
     fn looping(d: &DeckApp) -> bool { d.audio.loop_active.load(Ordering::Relaxed) }
@@ -9235,7 +9733,7 @@ mod deck_tests {
             let fl = d.audio.in_flight.load(Ordering::Relaxed);
             let step = last.elapsed().as_secs_f64() * SR as f64;
             last = Instant::now();
-            est.update(raw / 2, fl as f64 / 2.0, lp, step, SR);
+            est.update(raw / 2, fl as f64 / 2.0, None, lp, step, SR);
             let sample = audio::heard_sample_in(raw, fl, false, Some((ls, le)));
             let readings = [d.heard_pos(raw, fl) / 2.0, est.frames, sample as f64 / 2.0];
             for (i, f) in readings.iter().enumerate() {
@@ -9653,6 +10151,41 @@ mod keyboard_tests {
     use super::deck_harness::*;
     use super::*;
 
+    /// MENU → OUTPUT LATENCY by ear: right / left (the arrow keys, the
+    /// handhelds' D-pad) step it 1 ms on / back, and the deck counts it at
+    /// once: what it holds in flight grows by that much, so the heard
+    /// position (and SYNC, which places it) moves with every press.
+    #[test]
+    fn output_latency_steps_both_ways_in_the_menu_and_the_deck_counts_it() {
+        let mut d = deck(30.0);
+        let row = settings::MENU.iter().position(|(s, _)| *s == settings::Setting::OutputLatency).expect("the row");
+        d.screen_mode = ScreenMode::Menu;
+        d.menu_cursor = row;
+        let base = d.settings.latency_ms();
+        d.key(KeyCode::Enter);
+        d.audio.set_playing(true);
+        let in_flight_ms = |d: &mut DeckApp| {
+            let mut sum = 0.0;
+            for _ in 0..30 { d.run(0.02); sum += d.audio.in_flight.load(Ordering::Relaxed) as f64 / 2.0 / SR as f64 * 1000.0; }
+            sum / 30.0
+        };
+        let before = in_flight_ms(&mut d);
+        for _ in 0..52 { d.key(KeyCode::ArrowRight); }
+        for _ in 0..2 { d.key(KeyCode::ArrowLeft); }
+        assert_eq!(d.settings.latency_ms(), base + 1.0 + 50.0, "Enter stepped on once, then +52 -2");
+        assert_eq!(d.screen_mode, ScreenMode::Menu, "left does not leave the MENU");
+        assert!((d.audio.stats.extra_latency_ms() - d.settings.latency_ms() as f64).abs() < 1e-6, "live, not at the next launch");
+        let after = in_flight_ms(&mut d);
+        assert!((after - before - 50.0).abs() < 12.0, "in flight {before:.1} → {after:.1} ms: +50 counted");
+        // And back below zero.
+        for _ in 0..70 { d.key(KeyCode::ArrowLeft); }
+        assert_eq!(d.settings.value(settings::Setting::OutputLatency), format!("{:+.0} ms   ◀ ▶", base - 19.0));
+        // Elsewhere in a list left is BACK, as before.
+        d.screen_mode = ScreenMode::TagList;
+        d.key(KeyCode::ArrowLeft);
+        assert_eq!(d.screen_mode, ScreenMode::Playback);
+    }
+
     impl DeckApp {
         /// Tap a key: down, up, then the frame applies what it queued.
         /// Returns whether the key asked to quit.
@@ -9673,6 +10206,47 @@ mod keyboard_tests {
         fn playing(&self) -> bool { self.audio.playing.load(Ordering::Relaxed) }
         fn tempo(&self) -> f32 { f32::from_bits(self.fader_speed.load(Ordering::Relaxed)) }
         fn pad_axis_is_dead(&self, x: f32) -> bool { gamepad::dead_zone(x) == 0.0 }
+    }
+
+    /// Loops on a handheld (no faceplate): SELECT + L2 / R2 set LOOP IN /
+    /// OUT, SELECT + Y leaves and re-enters it, SELECT + X makes a 4-beat
+    /// loop; SELECT let go, the same buttons are memory CALL, SYNC, BROWSE.
+    #[test]
+    fn a_handheld_pad_sets_and_leaves_loops_with_select() {
+        use gamepad::Button as P;
+        let looping = |d: &DeckApp| d.audio.loop_active.load(Ordering::Relaxed);
+        let with_select = |d: &mut DeckApp, b: P| {
+            d.pad_input(P::Select, true);
+            d.pad_input(b, true); d.pad_input(b, false);
+            d.pad_input(P::Select, false);
+            d.flush();
+        };
+        let mut d = deck(30.0);
+        d.pad_input(P::B, true); d.pad_input(P::B, false); d.flush();
+        d.run(1.0);
+        with_select(&mut d, P::L2);
+        let start = d.at();
+        d.run(0.5);
+        with_select(&mut d, P::R2);
+        let out = d.at();
+        assert!(looping(&d), "SELECT + L2, SELECT + R2 = a loop");
+        d.run(1.5);
+        assert!(d.at() >= start - 0.05 && d.at() <= out + 0.05, "looping {start:.2}..{out:.2}, at {:.2}", d.at());
+        with_select(&mut d, P::Y);
+        assert!(!looping(&d), "SELECT + Y = EXIT");
+        with_select(&mut d, P::Y);
+        assert!(looping(&d), "SELECT + Y again = RELOOP");
+        with_select(&mut d, P::Y);
+        with_select(&mut d, P::X);
+        assert!(looping(&d), "SELECT + X = a 4-beat loop");
+        let s = d.audio.loop_start.load(Ordering::Relaxed) as f64 / (SR as f64 * 2.0);
+        let e = d.audio.loop_end.load(Ordering::Relaxed) as f64 / (SR as f64 * 2.0);
+        assert!((e - s - 2.0).abs() < 0.01, "4 beats at 120 BPM: {s:.3}..{e:.3}");
+        with_select(&mut d, P::X);
+        assert!(!looping(&d), "SELECT + X again leaves it");
+        // Without SELECT, X is still BROWSE.
+        d.pad_input(P::X, true); d.pad_input(P::X, false); d.flush();
+        assert_eq!(d.screen_mode, ScreenMode::Browse);
     }
 
     /// The handheld's buttons, end to end: B plays and pauses, A is the

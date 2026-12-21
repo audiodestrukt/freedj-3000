@@ -247,6 +247,19 @@ pub struct Layout {
     pub key:       Rect,
     // list screens: the status strip along the bottom
     pub strip_overview: Rect,
+    /// A multi-layer deck's two-waveform view ([`split_layout`]): the deck
+    /// in front's half (whose rects the fields above now are) and the
+    /// other's.  None: the unit's screen.
+    pub split: Option<Split>,
+}
+
+/// The two-waveform view (`--flip-view waveforms`): this deck's half and
+/// the other deck's, each a header, an overview and a waveform.
+pub struct Split {
+    pub own:   PeerPanel,
+    pub other: PeerPanel,
+    pub own_deck:   crate::snapshot::PeerDeck,
+    pub other_deck: crate::snapshot::PeerDeck,
 }
 
 /// Output pixels across the enlarged waveform, for the marks that scroll
@@ -322,7 +335,78 @@ pub fn layout(screen: Rect, panel_open: bool) -> Layout {
         mt:        r(1172.0, 594.0, 1260.0, 621.0),
         key:       r(1172.0, 630.0, 1260.0, 700.0),
         strip_overview: r(260.0, 650.0, 890.0, 690.0),
+        split:     None,
     }
+}
+
+/// The two-waveform view's halves, (top, bottom): from the top of the
+/// waveform field to the bottom of the overview's ruler (the info block's
+/// readouts move into each deck's header), two panels of equal height,
+/// mirrored about the middle.  The top one reads header, overview,
+/// waveform down; the bottom one waveform, overview, header, so the two
+/// waveforms meet in the middle, where the eye matches their beats.
+/// `bottom`: on a handheld's taller panel, down to there instead (the
+/// panel under the screen joins the two halves).
+pub fn split_panels(l: &Layout, bottom: Option<f32>) -> (PeerPanel, PeerPanel) {
+    let u = l.screen.height() / ASPECT.y;
+    let (x0, x1) = (l.screen.min.x, l.screen.max.x);
+    let (y0, y1) = (l.field.min.y, bottom.unwrap_or(l.ruler.max.y));
+    let (gap, mid, hh, oh, mx) = (4.0 * u, 6.0 * u, 34.0 * u, 40.0 * u, 8.0 * u);
+    let half = (y1 - y0 - mid) / 2.0;
+    let rect = |a: f32, b: f32| Rect::from_min_max(Pos2::new(x0, a), Pos2::new(x1, b));
+    let over = |a: f32, b: f32| Rect::from_min_max(Pos2::new(x0 + mx, a), Pos2::new(x1 - mx, b));
+    let top = PeerPanel {
+        area:     rect(y0, y0 + half),
+        header:   rect(y0, y0 + hh),
+        overview: over(y0 + hh + gap, y0 + hh + gap + oh),
+        wave:     rect(y0 + hh + 2.0 * gap + oh, y0 + half),
+    };
+    let b0 = y1 - half;
+    let bottom = PeerPanel {
+        area:     rect(b0, y1),
+        wave:     rect(b0, y1 - hh - 2.0 * gap - oh),
+        overview: over(y1 - hh - gap - oh, y1 - hh - gap),
+        header:   rect(y1 - hh, y1),
+    };
+    (top, bottom)
+}
+
+/// Turn the playback layout into the two-waveform view: this deck's marks
+/// (ticks, cues, loop, playhead, ZOOM) go to `own`'s waveform, its needle
+/// search to `own`'s overview.  The ticks sit inside the waveform's top and
+/// bottom edges: there are no tick rows around a half.
+pub fn split_layout(l: &mut Layout, own_on_top: bool, own_deck: crate::snapshot::PeerDeck, other_deck: crate::snapshot::PeerDeck, below: Option<f32>) {
+    let u = l.screen.height() / ASPECT.y;
+    let (top, bottom) = split_panels(l, below);
+    let (own, other) = if own_on_top { (top, bottom) } else { (bottom, top) };
+    let w = own.wave;
+    l.field = w;
+    l.wave = w;
+    l.ticks_top = Rect::from_min_max(w.min, Pos2::new(w.max.x, w.min.y + 10.0 * u));
+    l.ticks_bot = Rect::from_min_max(Pos2::new(w.min.x, w.max.y - 10.0 * u), w.max);
+    l.loop_mark = Rect::from_min_max(Pos2::new(w.min.x, w.max.y - 46.0 * u), w.max);
+    // The pill with its GRID word after it (64 more), inside the screen.
+    l.zoom = Rect::from_min_size(Pos2::new(w.max.x - 140.0 * u, w.min.y + 14.0 * u), Vec2::new(56.0 * u, 22.0 * u));
+    l.overview = own.overview;
+    l.split = Some(Split { own, other, own_deck, other_deck });
+}
+
+/// `outer` less `holes` (which do not overlap top to bottom): the ground
+/// the skin paints, leaving the renderer's rects showing.
+fn cover_holes(outer: Rect, mut holes: Vec<Rect>) -> Vec<Rect> {
+    holes.retain(|h| h.is_positive());
+    holes.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let mut out = Vec::new();
+    let mut y = outer.min.y;
+    for h in holes {
+        out.push(Rect::from_min_max(Pos2::new(outer.min.x, y), Pos2::new(outer.max.x, h.min.y)));
+        out.push(Rect::from_min_max(Pos2::new(outer.min.x, h.min.y), Pos2::new(h.min.x, h.max.y)));
+        out.push(Rect::from_min_max(Pos2::new(h.max.x, h.min.y), Pos2::new(outer.max.x, h.max.y)));
+        y = h.max.y;
+    }
+    out.push(Rect::from_min_max(Pos2::new(outer.min.x, y), outer.max));
+    out.retain(|r| r.is_positive());
+    out
 }
 
 // ── Drawing ──────────────────────────────────────────────────────────────────
@@ -347,9 +431,12 @@ pub fn draw(ctx: &egui::Context, snap: &DeckSnapshot, lay: &Layout, view: &Scree
                 for part in cover(ui.max_rect(), lay.screen, keep) { p.rect_filled(part, 0.0, BG); }
             }
         }
-        for part in cover(lay.screen, lay.wave, lay.overview) {
-            p.rect_filled(part, 0.0, BG);
-        }
+        let ground = match &lay.split {
+            Some(sp) if matches!(view, ScreenView::Playback | ScreenView::Perform) =>
+                cover_holes(lay.screen, vec![sp.own.wave, sp.own.overview, sp.other.wave, sp.other.overview]),
+            _ => cover(lay.screen, lay.wave, lay.overview),
+        };
+        for part in ground { p.rect_filled(part, 0.0, BG); }
         let u = lay.screen.height() / ASPECT.y; // points per unit pixel
         // The wheel or trackpad over a list screen turns the browse knob.
         if matches!(view, ScreenView::Browse(_) | ScreenView::Source(..) | ScreenView::TagList | ScreenView::Menu(_, _, false)) {
@@ -362,6 +449,11 @@ pub fn draw(ctx: &egui::Context, snap: &DeckSnapshot, lay: &Layout, view: &Scree
             ScreenView::Menu(_, _, true) => return draw_about(ui, snap, lay, u, out),
             ScreenView::Menu(settings, cursor, false) => return draw_utility(ui, snap, lay, settings, *cursor, u, out),
             ScreenView::Info => draw_info(ui, ctx, snap, lay, u, out),
+            ScreenView::Playback | ScreenView::Perform if lay.split.is_some() => {
+                draw_header(ui, ctx, snap, lay, u, out);
+                draw_field(ui, snap, lay, u, out);
+                return draw_split(ui, snap, lay, u, out);
+            }
             ScreenView::Playback | ScreenView::Perform | ScreenView::History(..) => {
                 draw_header(ui, ctx, snap, lay, u, out);
                 draw_field(ui, snap, lay, u, out);
@@ -412,6 +504,17 @@ pub fn handheld_split(win: Rect) -> Option<(Rect, Rect)> {
         let screen = Rect::from_min_size(win.min, egui::vec2(win.width(), h));
         (screen, Rect::from_min_max(Pos2::new(win.min.x, screen.max.y), win.max))
     })
+}
+
+/// [`handheld_split`] when the panel under the screen is wanted:
+/// `OPENDECK_HANDHELD_PANEL=0` keeps a handheld to the CDJ-3000 screen alone,
+/// centred in its panel as on a 16:9 one (no other deck below).
+pub fn handheld_layout(win: Rect) -> Option<(Rect, Rect)> {
+    handheld_layout_if(win, std::env::var("OPENDECK_HANDHELD_PANEL").as_deref() != Ok("0"))
+}
+
+pub fn handheld_layout_if(win: Rect, panel: bool) -> Option<(Rect, Rect)> {
+    panel.then(|| handheld_split(win)).flatten()
 }
 
 /// egui temp data: the rect under a handheld's screen (`Option<Rect>`),
@@ -483,6 +586,69 @@ pub fn peer_panel(ctx: &egui::Context, d: Option<&crate::snapshot::PeerDeck>, l:
         label(ui, Pos2::new(title_x, cy), Align2::LEFT_CENTER, title, px, u, TEXT);
     });
 }
+
+/// The two-waveform view's own parts: a header for each deck (the one in
+/// front lit, the screen's controls drive it), the marks on this deck's
+/// overview, and the other deck's half as a key: a tap on it flips to it.
+fn draw_split(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32, out: &mut Vec<Event>) {
+    let Some(sp) = &lay.split else { return };
+    let p = ui.painter();
+    split_header(ui, &sp.own_deck, sp.own.header, true, u);
+    split_header(ui, &sp.other_deck, sp.other.header, false, u);
+    // The other deck's playhead, white as ours (the shader's is red).
+    p.vline(sp.other.wave.min.x + sp.other.wave.width() * snap.playhead_frac, sp.other.wave.y_range(), Stroke::new((3.0 * u).max(1.0), DIM));
+    // Ours: needle search, hot-cue flags along its top edge, the cue under.
+    needle_touch(ui, lay.overview, out);
+    let ov = lay.overview;
+    let total = snap.total_samples.max(1) as f32;
+    for (i, c) in snap.hot_cues.iter().enumerate() {
+        let Some(pos) = c else { continue };
+        let x = ov.min.x + *pos as f32 / total * ov.width();
+        let flag = Rect::from_min_size(Pos2::new(x, ov.min.y), Vec2::new(13.0 * u, 14.0 * u));
+        p.rect_filled(flag, 0.0, snap.hot_color(i, CUE_GREEN));
+        label(ui, flag.center(), Align2::CENTER_CENTER, (b'A' + i as u8) as char, 11.0, u, Color32::BLACK);
+    }
+    if snap.total_samples > 0 {
+        let x = ov.min.x + snap.cue_point as f32 / total * ov.width();
+        p.add(Shape::convex_polygon(vec![Pos2::new(x, ov.max.y - 12.0 * u), Pos2::new(x + 8.0 * u, ov.max.y), Pos2::new(x - 8.0 * u, ov.max.y)],
+                                    BARS_ORANGE, Stroke::NONE));
+    }
+    if ui.interact(sp.other.area, Id::new("split-other"), egui::Sense::click()).clicked() {
+        out.push(Event::Ui(UiEvent::FlipOther));
+    }
+}
+
+/// One deck's header in the two-waveform view: its letter (orange when it
+/// is master), title, and on the right its time, tempo and pitch.  The deck
+/// in front is lit, the other dimmed.
+fn split_header(ui: &Ui, d: &crate::snapshot::PeerDeck, h: Rect, front: bool, u: f32) {
+    let p = ui.painter();
+    p.rect_filled(h, 0.0, if front { FRONT_PANE } else { PANE });
+    if front { p.rect_stroke(h.shrink(1.0), 0.0, Stroke::new((2.0 * u).max(1.0), SEL_BLUE)); }
+    let ink = if front { TEXT } else { DIM };
+    let cy = h.center().y;
+    let px = 22.0;
+    let b = Rect::from_min_size(h.min + Vec2::new(8.0 * u, 4.0 * u), Vec2::splat(h.height() - 8.0 * u));
+    if d.master { p.rect_filled(b, 3.0 * u, BARS_ORANGE); } else { p.rect_stroke(b, 3.0 * u, Stroke::new(1.5, ink)); }
+    label(ui, b.center(), Align2::CENTER_CENTER, &d.badge, px, u, if d.master { BG } else { ink });
+    let secs = d.playhead_s.max(0.0);
+    let time = format!("{:02}:{:02}", (secs / 60.0).floor() as u64, (secs % 60.0).floor() as u64);
+    let bpm = d.bpm.map_or("--.-".to_string(), |b| format!("{b:.1}"));
+    let tempo = format!("{}{:.2}%", if d.tempo_pct >= 0.0 { "+" } else { "" }, d.tempo_pct);
+    let right = h.max.x - 12.0 * u;
+    let t = label(ui, Pos2::new(right, cy), Align2::RIGHT_CENTER, &tempo, px * 0.8, u, if d.sync { SEL_BLUE } else { ink });
+    let bp = label(ui, Pos2::new(t.min.x - 24.0 * u, cy), Align2::RIGHT_CENTER, format!("{bpm} BPM"), px, u, ink);
+    let tm = label(ui, Pos2::new(bp.min.x - 24.0 * u, cy), Align2::RIGHT_CENTER, &time, px, u, ink);
+    let title_x = b.max.x + 12.0 * u;
+    let room = (tm.min.x - 20.0 * u - title_x).max(0.0);
+    let font = FontId::proportional(px * u);
+    let mut title = d.title.clone();
+    while !title.is_empty() && ui.fonts(|f| f.layout_no_wrap(title.clone(), font.clone(), ink).size().x) > room { title.pop(); }
+    label(ui, Pos2::new(title_x, cy), Align2::LEFT_CENTER, title, px, u, ink);
+}
+
+/// The header of the deck in front, in the two-waveform view.
+const FRONT_PANE: Color32 = Color32::from_rgb(0x0a, 0x2a, 0x48);
 
 /// The incoming deck's colour (deck flip): a player on the network.
 const INCOMING: Color32 = Color32::from_rgb(0x2b, 0xc8, 0xe8);
@@ -688,7 +854,7 @@ fn draw_field(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32, out: &mut Vec<
         // past the track's end too (2026-11-12, at 3.1, 5.3 and 8.0 s).
         for (n, num) in [(16.0, "16"), (32.0, "32")] {
             let x = ahead_x(w, n * period / hop, cols, snap.playhead_frac);
-            if x <= w.max.x {
+            if x <= w.max.x && lay.split.is_none() {
                 label(ui, Pos2::new(x, lay.ticks_bot.max.y + 8.0 * u), Align2::CENTER_CENTER, num, 17.0, u, TEXT);
             }
         }
@@ -2860,7 +3026,8 @@ fn draw_utility(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, settings: &Settings,
         let Some(rr) = list_row(pane, u, k) else { break };
         if tap(ui, rr, &format!("cdj-util-{i}")).0 {
             ui.data_mut(|d| d.insert_temp(held, (i, first)));
-            out.push(Event::Ui(UiEvent::MenuTap(i)));
+            let left = ui.input(|r| r.pointer.interact_pos()).is_some_and(|p| p.x < rr.center().x);
+            out.push(Event::Ui(UiEvent::MenuTap(i, Settings::tap_dir(MENU[i].0, left))));
         }
     }
     draw_status_strip(ui, snap, lay, u, out);
@@ -3165,7 +3332,7 @@ mod utility_tests {
         for ev in [vec![E::PointerMoved(at)], vec![btn(true)], vec![btn(false)], vec![]] {
             out.extend(frame(ctx, lay, cursor, ev).0);
         }
-        let taps: Vec<usize> = out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i)) => Some(*i), _ => None }).collect();
+        let taps: Vec<usize> = out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i, _)) => Some(*i), _ => None }).collect();
         assert!(taps.len() <= 1, "one click, one setting: {taps:?}");
         taps.first().copied()
     }
@@ -3196,6 +3363,27 @@ mod utility_tests {
         }
     }
 
+    /// OUTPUT LATENCY's row steps down on its left half and up on its
+    /// right (◀ ▶): touch adjusts it both ways.
+    #[test]
+    fn output_latency_row_steps_down_on_the_left_and_up_on_the_right() {
+        let row = MENU.iter().position(|(s, _)| *s == Setting::OutputLatency).unwrap();
+        for lay in lays() {
+            let u = lay.screen.height() / ASPECT.y;
+            let (_, shown) = frame(&egui::Context::default(), &lay, row, vec![]);
+            let at = shown.iter().find(|(i, _)| *i == row).expect("drawn").1;
+            let dirs = |p: Pos2| {
+                let ctx = egui::Context::default();
+                let btn = |pressed| E::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut out = Vec::new();
+                for ev in [vec![E::PointerMoved(p)], vec![btn(true)], vec![btn(false)], vec![]] { out.extend(frame(&ctx, &lay, row, ev).0); }
+                out.iter().filter_map(|e| match e { Event::Ui(UiEvent::MenuTap(i, d)) if *i == row => Some(*d), _ => None }).collect::<Vec<_>>()
+            };
+            assert_eq!(dirs(at), vec![-1], "on its name (the left half)");
+            assert_eq!(dirs(Pos2::new(lay.screen.max.x - 30.0 * u, at.y)), vec![1], "on its value (the right half)");
+        }
+    }
+
     /// The highlighted row is always on show, the last (ABOUT) too.
     #[test]
     fn every_setting_can_be_scrolled_to() {
@@ -3223,6 +3411,129 @@ mod utility_tests {
                 let turned = (i + 1) % MENU.len();
                 assert_eq!(frame(&ctx, &lay, turned, vec![]).1, frame(&egui::Context::default(), &lay, turned, vec![]).1, "knob to {}", MENU[turned].1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::snapshot::PeerDeck;
+    use egui::{Event as E, PointerButton, RawInput};
+
+    fn deck(badge: &str) -> PeerDeck {
+        PeerDeck { badge: badge.into(), incoming: false, title: format!("Track {badge}"), playing: true, master: false, sync: false,
+                   bpm: Some(124.0), tempo_pct: 0.0, playhead_s: 30.0, grid: None, cols_per_s: 150.0 }
+    }
+    fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, ASPECT) }
+
+    /// Dan's layout: two waveforms of the same height, each with its
+    /// overview; the top deck's overview above its waveform, the bottom
+    /// one's below, so the waveforms meet in the middle.
+    #[test]
+    fn two_equal_waveforms_with_their_overviews_mirrored() {
+        let l = layout(screen(), false);
+        let (top, bot) = split_panels(&l, None);
+        assert!((top.area.height() - bot.area.height()).abs() < 0.01);
+        assert!((top.wave.height() - bot.wave.height()).abs() < 0.01, "{} vs {}", top.wave.height(), bot.wave.height());
+        assert!((top.overview.height() - bot.overview.height()).abs() < 0.01);
+        assert!(top.header.max.y <= top.overview.min.y && top.overview.max.y <= top.wave.min.y, "top: header, overview, waveform");
+        assert!(bot.wave.max.y <= bot.overview.min.y && bot.overview.max.y <= bot.header.min.y, "bottom: waveform, overview, header");
+        assert!(bot.wave.min.y - top.wave.max.y <= 10.0, "the waveforms meet in the middle");
+        assert!(top.wave.height() > 140.0, "most of the unit's 188 px each: {}", top.wave.height());
+        assert!(top.area.min.y >= l.bars.max.y, "under the title bar and the meter row");
+        for r in [top.area, bot.area, top.wave, bot.wave, top.overview, bot.overview] {
+            assert!(screen().expand(0.5).contains_rect(r), "{r:?} off screen");
+        }
+    }
+
+    /// On a square handheld the panel under the screen joins the halves:
+    /// still equal and mirrored, down to the panel's bottom.
+    #[test]
+    fn on_a_square_handheld_the_halves_take_the_panel_too() {
+        let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 720.0));
+        let (s, below) = handheld_split(win).expect("square splits");
+        let l = layout(s, false);
+        let (top, bot) = split_panels(&l, Some(below.max.y));
+        assert!((top.wave.height() - bot.wave.height()).abs() < 0.01);
+        assert!((bot.header.max.y - 720.0).abs() < 0.01, "down to the bottom");
+        let (t16, _) = split_panels(&l, None);
+        assert!(top.wave.height() > 2.0 * t16.wave.height(), "{} vs {}", top.wave.height(), t16.wave.height());
+    }
+
+    /// The deck in front draws its ticks, cues, loop and playhead in its
+    /// own half, top or bottom, and its needle search is its own overview.
+    #[test]
+    fn the_deck_in_front_keeps_its_marks_in_its_own_half() {
+        let (top, bot) = split_panels(&layout(screen(), false), None);
+        for on_top in [true, false] {
+            let mut l = layout(screen(), false);
+            split_layout(&mut l, on_top, deck("A"), deck("B"), None);
+            let sp = l.split.as_ref().expect("split");
+            assert_eq!((sp.own, sp.other), if on_top { (top, bot) } else { (bot, top) });
+            assert_eq!((l.wave, l.field, l.overview), (sp.own.wave, sp.own.wave, sp.own.overview));
+            for r in [l.ticks_top, l.ticks_bot, l.loop_mark, l.zoom] {
+                assert!(sp.own.wave.contains_rect(r), "{r:?} outside its waveform (top {on_top})");
+            }
+            // ZOOM's pill has its GRID word after it: on the screen too.
+            assert!(l.zoom.max.x + 64.0 <= l.screen.max.x, "GRID runs off the screen");
+        }
+    }
+
+    /// The ground the skin paints leaves the renderer all four rects (both
+    /// waveforms, both overviews) and covers the rest of the screen.
+    #[test]
+    fn the_ground_leaves_both_decks_to_the_renderer() {
+        let (top, bot) = split_panels(&layout(screen(), false), None);
+        let holes = [top.wave, top.overview, bot.wave, bot.overview];
+        let ground = cover_holes(screen(), holes.to_vec());
+        for h in holes {
+            for g in &ground { assert!(!g.intersect(h).is_positive(), "{g:?} covers {h:?}"); }
+        }
+        let area = |r: &Rect| r.width() * r.height();
+        let covered: f32 = ground.iter().map(area).sum();
+        let open: f32 = holes.iter().map(area).sum();
+        assert!((covered + open - area(&screen())).abs() < 1.0, "the rest is covered: {covered} + {open}");
+    }
+
+    fn frame(ctx: &egui::Context, snap: &DeckSnapshot, lay: &Layout, events: Vec<E>) -> Vec<Event> {
+        let mut out = Vec::new();
+        let u = lay.screen.height() / ASPECT.y;
+        let _ = ctx.run(RawInput { events, screen_rect: Some(lay.screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                draw_field(ui, snap, lay, u, &mut out);
+                draw_split(ui, snap, lay, u, &mut out);
+            });
+        });
+        out
+    }
+
+    fn click(snap: &DeckSnapshot, lay: &Layout, at: Pos2) -> Vec<Event> {
+        let ctx = egui::Context::default();
+        let btn = |pressed| E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&ctx, snap, lay, vec![E::PointerMoved(at)]);
+        let mut out = frame(&ctx, snap, lay, vec![btn(true)]);
+        out.extend(frame(&ctx, snap, lay, vec![btn(false)]));
+        out
+    }
+
+    /// A tap on the other deck's half (its waveform, overview or header)
+    /// flips the controls to it; a tap on our overview searches our track.
+    #[test]
+    fn a_tap_on_the_other_half_flips_and_on_ours_searches() {
+        let tags = opendeck_decode::TrackTags::default();
+        let snap = DeckSnapshot::test(&tags);
+        for on_top in [true, false] {
+            let mut l = layout(screen(), false);
+            split_layout(&mut l, on_top, deck("A"), deck("B"), None);
+            let other = l.split.as_ref().unwrap().other;
+            for at in [other.wave.center(), other.overview.center(), other.header.center()] {
+                let ev = click(&snap, &l, at);
+                assert!(ev.iter().any(|e| matches!(e, Event::Ui(UiEvent::FlipOther))), "tap at {at:?}: {ev:?}");
+            }
+            let ev = click(&snap, &l, l.overview.center());
+            assert!(ev.iter().any(|e| matches!(e, Event::Deck(ControlEvent::NeedleSearch { .. }))), "needle: {ev:?}");
+            assert!(!ev.iter().any(|e| matches!(e, Event::Ui(UiEvent::FlipOther))), "our own overview is not a flip");
         }
     }
 }
@@ -3415,6 +3726,15 @@ mod three_band_preview_tests {
 #[cfg(test)]
 mod handheld_tests {
     use super::*;
+
+    /// OPENDECK_HANDHELD_PANEL=0: the square R36 Ultra shows the CDJ-3000
+    /// screen alone (letterboxed by the caller), nothing under it.
+    #[test]
+    fn the_panel_under_a_handhelds_screen_can_be_turned_off() {
+        let sq = Rect::from_min_size(Pos2::ZERO, egui::vec2(720.0, 720.0));
+        assert!(handheld_layout_if(sq, true).is_some(), "on by default: the other deck below");
+        assert_eq!(handheld_layout_if(sq, false), None, "off: just the screen");
+    }
 
     /// A handheld's panels: the whole 16:9 screen across the top at the
     /// panel's width, readouts in the rest; a 16:9 window has no split.

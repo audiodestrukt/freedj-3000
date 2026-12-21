@@ -164,6 +164,8 @@ pub fn run(layers: &mut dyn crate::Layers) -> Result<()> {
     app.renderer = Some(Box::new(renderer));
     app.apply_wave_color();
 
+    // Keys SDL doesn't report (OPENDECK_EVDEV_KEYS: the Brick's green buttons).
+    let evdev_keys = crate::evdev_keys::start();
     loop {
         // The layer behind: its queue, loads and DVS; a flip it asked for.
         layers.between_frames();
@@ -233,6 +235,13 @@ pub fn run(layers: &mut dyn crate::Layers) -> Result<()> {
             if let Some(Host::Sdl(h)) = app.host.as_mut() { h.translate(&ev); }
             // The pad's flip button, at once too.
             layers.flip_if_asked();
+        }
+        if let Some(rx) = &evdev_keys {
+            for ev in rx.try_iter() {
+                let app = layers.front();
+                app.events.push(crate::Event::Deck(ev));
+                app.request_redraw();
+            }
         }
         if resized {
             // The canvas is the truth for the pixel size; the host caches it.

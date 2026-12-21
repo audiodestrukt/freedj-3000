@@ -76,7 +76,7 @@ fn main() {
     row("decode", secs, w0.elapsed().as_secs_f64(), cpu().0 - c0, false, &format!("{sr} Hz {ch} ch"));
 
     // ── Key lock: each engine at +8 %, in the deck's 512-frame blocks ───────
-    for engine in [Engine::Wsola, Engine::Bungee, Engine::RubberBand] {
+    for engine in [Engine::Wsola, Engine::Bungee, Engine::RubberBandR2, Engine::RubberBandR3Short, Engine::RubberBand] {
         if !engine.built() { continue }
         let mut st = Stretcher::new(engine, sr, ch as u8);
         st.set_speed(1.08);

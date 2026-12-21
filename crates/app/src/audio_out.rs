@@ -29,6 +29,8 @@ pub struct Format {
 pub trait AudioOut {
     /// What the deck should run at.
     fn format(&self) -> Format;
+    /// The device's name: MENU → OUTPUT LATENCY is kept per output.
+    fn name(&self) -> String { "default".into() }
     /// Start pulling the deck's output.  The returned [`Running`] keeps the
     /// output going; dropping it stops it.
     fn start(self: Box<Self>, src: RenderSource) -> Result<Running>;

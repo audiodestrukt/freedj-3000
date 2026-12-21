@@ -45,6 +45,7 @@ struct Shim
 	// `chunk[c * chunkStride]`, `chunkUsed` frames already delivered.
 	std::vector<float> chunk;
 	int chunkStride = 0, chunkFrames = 0, chunkUsed = 0;
+	double lastSpeed = 1.;      // the speed of the last push, for outputDelay
 	double chunkPos0 = std::numeric_limits<double>::quiet_NaN(), chunkPos1 = chunkPos0;
 
 	Shim(int sampleRate, int channels, int maxInput) :
@@ -134,6 +135,7 @@ struct Shim
 	{
 		append(in, inFrames);
 		speed = std::max(speed, 1e-3);
+		lastSpeed = speed;
 		const double targetPos = double(histEnd) - window / 2.;
 		if (targetPos <= outPos)
 			return 0;
@@ -186,6 +188,20 @@ struct Shim
 	{
 		return std::max(window / 2., double(histEnd) - outPos);
 	}
+
+	// Output frames the sound lags `outPos` by: the input position of the
+	// next frame to come out (where it falls in the current chunk, whose
+	// first and last frames are the grains at chunkPos0 and chunkPos1)
+	// against outPos, the input position the frame count has reached.
+	// Measured at two synthesis hops (1 024 frames at 48 kHz).
+	int outputDelay() const
+	{
+		if (std::isnan(chunkPos0) || chunkFrames <= 0)
+			return 0;
+		const double f = double(chunkUsed) / chunkFrames;
+		const double at = chunkPos0 + f * (chunkPos1 - chunkPos0);
+		return int(std::lround(std::max(0., outPos - at) / std::max(lastSpeed, 1e-3)));
+	}
 };
 
 } // namespace
@@ -221,6 +237,11 @@ int od_bungee_process(void *p, const float *const *in, float *const *out, int in
 double od_bungee_latency(void *p)
 {
 	return static_cast<Shim *>(p)->latency();
+}
+
+int od_bungee_output_delay(void *p)
+{
+	return static_cast<Shim *>(p)->outputDelay();
 }
 
 void od_bungee_reset(void *p)

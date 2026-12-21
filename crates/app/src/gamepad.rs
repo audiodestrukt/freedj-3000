@@ -10,13 +10,13 @@
 //! |---|---|---|
 //! | A | CUE (held = preview) | load / enter |
 //! | B | PLAY / PAUSE | back |
-//! | X | BROWSE | BROWSE (toggle off) |
-//! | Y | SYNC | SOURCE |
+//! | X | BROWSE (SELECT held: 4-beat loop) | BROWSE (toggle off) |
+//! | Y | SYNC (SELECT held: RELOOP / EXIT) | SOURCE |
 //! | D-pad ▲ / ▼ | tempo ±1 % | move the cursor |
 //! | D-pad ◀ / ▶ | jog nudge | back / enter |
 //! | L1 | multi deck: next layer (SELECT held: the one before) | |
 //! | R1 | BEAT JUMP ▶ (SELECT held: the value) | |
-//! | L2 / R2 | memory CALL ◀ / ▶ | |
+//! | L2 / R2 | memory CALL ◀ / ▶ (SELECT held: LOOP IN / LOOP OUT) | |
 //! | L3 (click the jog stick) | BEAT JUMP ◀ | |
 //! | R3 | zoom in (SELECT held: out) | |
 //! | SELECT | held = SHIFT | |
@@ -69,14 +69,22 @@ pub fn action(b: Button, list: bool, select_held: bool) -> Action {
     let k = match b {
         P::Start if select_held => return Action::Quit,
         P::Guide  => return Action::Quit,
+        // Loops: SELECT + L2 / R2 = LOOP IN / OUT, SELECT + Y = RELOOP/EXIT,
+        // SELECT + X = a 4-beat loop (the keyboard's 1-4).
+        P::L2 if select_held && !list => K::Digit1,
+        P::R2 if select_held && !list => K::Digit2,
+        P::Y  if select_held && !list => K::Digit3,
+        P::X  if select_held && !list => K::Digit4,
         P::A      => K::Enter,
         P::B      => if list { K::Backspace } else { K::Space },
         P::X      => K::KeyB,
         P::Y      => if list { K::KeyO } else { K::KeyY },
         P::Up     => if list { K::ArrowUp }   else { K::Equal },
         P::Down   => if list { K::ArrowDown } else { K::Minus },
-        P::Left   => if list { K::Backspace } else { K::Comma },
-        P::Right  => if list { K::Enter }     else { K::Period },
+        // In a list left / right are BACK / LOAD, and in MENU they step the
+        // highlighted value back / on (the deck decides: the arrow keys).
+        P::Left   => if list { K::ArrowLeft }  else { K::Comma },
+        P::Right  => if list { K::ArrowRight } else { K::Period },
         P::L1 if select_held => return Action::FlipBack,
         P::L1     => return Action::Flip,
         P::R1     => K::KeyE,
@@ -100,6 +108,10 @@ mod tests {
         assert_eq!(action(Button::Down, true, false), Action::Key(KeyCode::ArrowDown));
         assert_eq!(action(Button::Down, false, false), Action::Key(KeyCode::Minus));
         assert_eq!(action(Button::B, true, false), Action::Key(KeyCode::Backspace));
+        // Left / right: BACK / LOAD in a list, a value back / on in MENU.
+        assert_eq!(action(Button::Left, true, false), Action::Key(KeyCode::ArrowLeft));
+        assert_eq!(action(Button::Right, true, false), Action::Key(KeyCode::ArrowRight));
+        assert_eq!(action(Button::Left, false, false), Action::Key(KeyCode::Comma));
         assert_eq!(action(Button::B, false, false), Action::Key(KeyCode::Space));
         // No SOURCE button on a handheld: Y is it on the list screens.
         assert_eq!(action(Button::Y, true, false), Action::Key(KeyCode::KeyO));
@@ -113,6 +125,18 @@ mod tests {
         assert_eq!(action(Button::R1, false, false), Action::Key(KeyCode::KeyE));
         assert_eq!(action(Button::R3, false, false), Action::Key(KeyCode::KeyZ));
         assert_eq!(action(Button::R3, false, true), Action::Key(KeyCode::KeyX));
+    }
+
+    #[test]
+    fn select_with_the_shoulders_and_face_buttons_loops() {
+        assert_eq!(action(Button::L2, false, true), Action::Key(KeyCode::Digit1), "LOOP IN");
+        assert_eq!(action(Button::R2, false, true), Action::Key(KeyCode::Digit2), "LOOP OUT");
+        assert_eq!(action(Button::Y, false, true), Action::Key(KeyCode::Digit3), "RELOOP/EXIT");
+        assert_eq!(action(Button::X, false, true), Action::Key(KeyCode::Digit4), "4-beat loop");
+        // Without SELECT they are still memory CALL, SYNC and BROWSE.
+        assert_eq!(action(Button::L2, false, false), Action::Key(KeyCode::BracketLeft));
+        assert_eq!(action(Button::Y, false, false), Action::Key(KeyCode::KeyY));
+        assert_eq!(action(Button::X, false, false), Action::Key(KeyCode::KeyB));
     }
 
     #[test]
