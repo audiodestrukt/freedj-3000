@@ -68,6 +68,13 @@ impl Stream {
     }
 
     pub fn ssrc(&self) -> u32 { self.ssrc }
+
+    /// Where the packets go now.
+    pub fn dest(&self) -> SocketAddrV4 { self.dest }
+
+    /// Send the packets somewhere else from the next one (a mixer that
+    /// asked for the stream).  The SAP announcement keeps the first one.
+    pub fn set_dest(&mut self, dest: SocketAddrV4) { self.dest = dest; }
 }
 
 impl Drop for Stream {

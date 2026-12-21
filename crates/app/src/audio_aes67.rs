@@ -16,6 +16,11 @@
 //! | `OPENDECK_PTP` | on | `off`: never follow a grandmaster |
 //! | `OPENDECK_PTP_DOMAIN` | 0 | |
 //!
+//! A mixer can ask for the stream instead (Overdeck's `net_input = "auto"`,
+//! the ODAS requests in [`odas`]): the deck then sends to it, wherever it
+//! is, while it keeps asking, with or without DHCP.  The variables above
+//! are only where the stream goes while nobody asks.
+//!
 //! A multi-layer deck (`--deck-b` … `--deck-d`) sends one stream per layer,
 //! named `<name> A` … `<name> D`, each to its own group: layer i to the
 //! group's last number + i (`239.69.c.d`, `239.69.c.d+1`, …).  The layers
@@ -36,6 +41,8 @@ pub struct Aes67Out {
     pub stream: StreamConfig,
     /// `None`: the host's clock only.
     pub ptp: Option<PtpConfig>,
+    /// A mixer's request for this stream ([`odas`]); `None`: never asked.
+    pub asked: Option<Arc<odas::Slot>>,
 }
 
 /// A timeline this far from where the packets are (a grandmaster found,
@@ -61,6 +68,8 @@ impl AudioOut for Aes67Out {
         let ch = cfg.channels as usize;
         let fpp = cfg.frames_per_packet;
         let mut fill = src.render();
+        let asked = self.asked;
+        let configured = cfg.dest;
         std::thread::Builder::new().name("audio-aes67".into()).spawn(move || {
             try_realtime("aes67 output", 30);
             if wait {
@@ -78,6 +87,15 @@ impl AudioOut for Aes67Out {
             let mut buf = vec![0f32; fpp * ch];
             let mut next = frames(clock.now_ns());
             while !sd.load(Ordering::Relaxed) {
+                // A mixer that asked for the stream has it while its lease
+                // holds; then it goes back where it was set to go.
+                if let Some(a) = &asked {
+                    let want = a.dest().unwrap_or(configured);
+                    if want != stream.dest() {
+                        log::info!("aes67: \"{}\" now to {want}{}", cfg.name, if want == configured { " (no mixer asking)" } else { " (a mixer asked)" });
+                        stream.set_dest(want);
+                    }
+                }
                 let now = frames(clock.now_ns());
                 if (now - next).abs() > RESYNC_FRAMES {
                     log::info!("aes67: media clock moved {:+.1} ms; restarting the timestamps",
@@ -139,22 +157,34 @@ pub fn for_layer(dest: SocketAddrV4, name: &str, layer: Option<u8>) -> (SocketAd
 
 fn build_from_env(layer: Option<u8>) -> Result<Aes67Out> {
     let want = std::env::var("OPENDECK_AES67_IF").ok().filter(|s| !s.is_empty());
-    let (iface, ip) = pick_iface(want.as_deref())?;
+    // No address yet (a network with no DHCP hands out none until the
+    // interface gives itself a 169.254 one, which can be after the deck has
+    // started): stream anyway.  The socket isn't tied to an address, and a
+    // mixer asking for the stream (`odas`) says where it goes.
+    let (iface, ip, have_ip) = match pick_iface(want.as_deref()) {
+        Ok((i, ip)) => (i, ip, true),
+        Err(e) => {
+            log::warn!("{e:#}; streaming anyway, to whichever mixer asks for it");
+            (want.clone().unwrap_or_default(), Ipv4Addr::UNSPECIFIED, false)
+        }
+    };
     let dest = match std::env::var("OPENDECK_AES67_DEST").ok().filter(|s| !s.is_empty()) {
         Some(d) => parse_dest(&d)?,
-        None => default_dest(ip),
+        None if have_ip => default_dest(ip),
+        None => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
     };
     let name = std::env::var("OPENDECK_AES67_NAME").ok().filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("OpenDeck {}", opendeck_net::host_label()));
     let (dest, name) = for_layer(dest, &name, layer);
     let mac = opendeck_net::mac(&iface).unwrap_or_else(|| { let o = ip.octets(); [0x02, 0, o[0], o[1], o[2], o[3]] });
-    let ptp_on = !std::env::var("OPENDECK_PTP").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+    let ptp_on = have_ip && !std::env::var("OPENDECK_PTP").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
     let ptp = ptp_on.then(|| {
         let mut p = PtpConfig::on(ip, mac);
         if let Some(d) = std::env::var("OPENDECK_PTP_DOMAIN").ok().and_then(|d| d.parse().ok()) { p.domain = d; }
         p
     });
     Ok(Aes67Out {
+        asked: Some(odas::slot(layer.unwrap_or(0))),
         stream: StreamConfig {
             name, source: ip, dest, channels: 2, frames_per_packet: FRAMES_PER_PACKET, mac,
             sap: Some(sdp::SAP_ADDR), sap_interval: Duration::from_secs(5),
@@ -243,7 +273,7 @@ mod tests {
             let out = Aes67Out {
                 stream: StreamConfig { name, source: Ipv4Addr::LOCALHOST, dest, channels: 2, frames_per_packet: FRAMES_PER_PACKET,
                                        mac: [2, 0, 0, 0, 0, i], sap: Some(sap_at), sap_interval: Duration::from_secs(30) },
-                ptp: None,
+                ptp: None, asked: None,
             };
             let h = AudioHandle::open(Box::new(out), None).unwrap();
             // Each its own level: 0.1, 0.2, 0.3, 0.4.
@@ -266,6 +296,42 @@ mod tests {
         drop(decks);
     }
 
+    /// No address set and none of its own (a network with no DHCP): the
+    /// deck sends nothing until Overdeck asks for its audio, then streams to
+    /// the port asked, from wherever the request came; Overdeck's stop ends
+    /// it.
+    #[test]
+    fn a_deck_streams_to_the_mixer_that_asks() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let slot = Arc::new(odas::Slot::for_player(2));
+        let out = Aes67Out {
+            stream: StreamConfig {
+                name: "R36".into(), source: Ipv4Addr::UNSPECIFIED, dest: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                channels: 2, frames_per_packet: FRAMES_PER_PACKET, mac: [2, 0, 0, 0, 0, 8],
+                sap: None, sap_interval: Duration::from_secs(30),
+            },
+            ptp: None, asked: Some(Arc::clone(&slot)),
+        };
+        let h = AudioHandle::open(Box::new(out), None).unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(rx.recv_from(&mut buf).is_err(), "nothing before anyone asks");
+        let mut req = [0u8; 12];
+        req[..4].copy_from_slice(b"ODAS"); req[4] = 1; req[5] = 2;
+        req[6..8].copy_from_slice(&port.to_be_bytes()); req[8..10].copy_from_slice(&6u16.to_be_bytes()); req[10] = 2;
+        assert!(slot.handle(&req, Ipv4Addr::LOCALHOST, Instant::now()));
+        let (n, _) = rx.recv_from(&mut buf).expect("the stream came once asked");
+        assert!(rtp::parse(&buf[..n]).is_some());
+        req[5] = 0;
+        slot.handle(&req, Ipv4Addr::LOCALHOST, Instant::now());
+        std::thread::sleep(Duration::from_millis(50));
+        while rx.set_nonblocking(true).is_ok() && rx.recv_from(&mut buf).is_ok() {}
+        rx.set_nonblocking(false).unwrap();
+        assert!(rx.recv_from(&mut buf).is_err(), "stopped when Overdeck said stop");
+        drop(h);
+    }
+
     /// A deck playing a 1 kHz tone to the network: a receiver gets 1 ms
     /// packets in order at real time, their timestamps one packet apart and
     /// on the clock's timeline, carrying the tone at its level; SAP names
@@ -283,7 +349,7 @@ mod tests {
                 channels: 2, frames_per_packet: FRAMES_PER_PACKET, mac: [2, 0, 0, 0, 0, 7],
                 sap: Some(v4(&sap)), sap_interval: Duration::from_secs(30),
             },
-            ptp: None,
+            ptp: None, asked: None,
         };
         let h = AudioHandle::open(Box::new(out), None).unwrap();
         let sr = 48_000usize;
@@ -330,5 +396,180 @@ mod tests {
         let crossings = left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
         let per_ms = crossings as f64 / pkts.len() as f64;
         assert!((1.9..2.1).contains(&per_ms), "{per_ms:.2} crossings a ms");
+    }
+}
+
+/// Overdeck asking for a deck's audio (its `net_input = "auto"`; the
+/// protocol is freedj-overdeck `crates/overdeck/src/stream_req.rs`): every
+/// two seconds a 12-byte packet on UDP 5002, broadcast until it knows the
+/// player's address:
+///
+/// ```text
+///    0  "ODAS"   4  version 1   5  kind: 2 take, 1 keep, 0 stop
+///    6  port (u16 BE; 0 = 5002 + 2 x player)   8  lease (u16 BE, s)
+///   10  player number (others ignore it)       11  0
+/// ```
+///
+/// The stream goes to whoever asked: take makes it theirs; keep renews the
+/// holder's lease, or takes it if nobody holds it; stop from the holder
+/// ends it.  A lease that runs out puts the stream back where it was set
+/// to go.  So a deck needs no mixer address, which on a network with no
+/// DHCP (everyone on a 169.254 address of their own) it could not know.
+pub mod odas {
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub const PORT: u16 = 5002;
+
+    /// One stream's state: its Link player number, and who asked for it.
+    #[derive(Default)]
+    pub struct Slot {
+        player: AtomicU8,
+        held: Mutex<Option<Held>>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Held { by: Ipv4Addr, to: SocketAddrV4, until: Option<Instant> }
+
+    impl Slot {
+        /// A slot of its own, outside the process's registry (tests).
+        #[cfg(test)]
+        pub fn for_player(player: u8) -> Slot { let s = Slot::default(); s.player.store(player, Ordering::Relaxed); s }
+
+        /// Where a mixer wants the stream now, if one does.
+        pub fn dest(&self) -> Option<SocketAddrV4> { self.dest_at(Instant::now()) }
+
+        fn dest_at(&self, now: Instant) -> Option<SocketAddrV4> {
+            let h = (*self.held.lock().ok()?)?;
+            h.until.is_none_or(|u| now < u).then_some(h.to)
+        }
+
+        /// The mixer that has the stream now.
+        pub fn holder(&self) -> Option<Ipv4Addr> {
+            let now = Instant::now();
+            let h = (*self.held.lock().ok()?)?;
+            h.until.is_none_or(|u| now < u).then_some(h.by)
+        }
+
+        /// One request, from `from`: true if it was for this stream.
+        pub fn handle(&self, pkt: &[u8], from: Ipv4Addr, now: Instant) -> bool {
+            let Some((kind, port, lease, player)) = parse(pkt) else { return false };
+            let me = self.player.load(Ordering::Relaxed);
+            if me == 0 || player != me { return false; }
+            let port = if port == 0 { PORT + 2 * u16::from(me) } else { port };
+            let until = (lease > 0).then(|| now + Duration::from_secs(u64::from(lease)));
+            let Ok(mut held) = self.held.lock() else { return false };
+            let live = held.filter(|h| h.until.is_none_or(|u| now < u));
+            let mine = live.is_some_and(|h| h.by == from);
+            let ask = Held { by: from, to: SocketAddrV4::new(from, port), until };
+            match kind {
+                2 => *held = Some(ask),
+                1 if mine || live.is_none() => *held = Some(ask),
+                0 if mine => *held = None,
+                _ => {}
+            }
+            true
+        }
+    }
+
+    /// (kind, port, lease, player) of a request packet.
+    pub fn parse(p: &[u8]) -> Option<(u8, u16, u16, u8)> {
+        if p.len() < 12 || &p[..4] != b"ODAS" || p[4] != 1 || p[5] > 2 { return None; }
+        Some((p[5], u16::from_be_bytes([p[6], p[7]]), u16::from_be_bytes([p[8], p[9]]), p[10]))
+    }
+
+    fn slots() -> &'static Mutex<HashMap<u8, Arc<Slot>>> {
+        static S: OnceLock<Mutex<HashMap<u8, Arc<Slot>>>> = OnceLock::new();
+        S.get_or_init(Default::default)
+    }
+
+    /// Layer `layer`'s slot (0 for a deck on its own); the first one starts
+    /// the listener on [`PORT`].
+    pub fn slot(layer: u8) -> Arc<Slot> {
+        static LISTEN: OnceLock<()> = OnceLock::new();
+        LISTEN.get_or_init(|| { let _ = std::thread::Builder::new().name("aes67-odas".into()).spawn(listen); });
+        Arc::clone(slots().lock().unwrap_or_else(|e| e.into_inner()).entry(layer).or_default())
+    }
+
+    /// Layer `layer` plays as Link player `player` (a request names it).
+    pub fn set_player(layer: u8, player: u8) {
+        slot(layer).player.store(player, Ordering::Relaxed);
+    }
+
+    /// The mixer that has any of this process's streams.
+    pub fn mixer() -> Option<Ipv4Addr> {
+        let s = slots().lock().ok()?;
+        let mut v: Vec<_> = s.iter().collect();
+        v.sort_by_key(|(l, _)| **l);
+        v.into_iter().find_map(|(_, s)| s.holder())
+    }
+
+    fn listen() {
+        let sock = match bind() {
+            Ok(s) => s,
+            Err(e) => { log::warn!("aes67: can't listen for mixers asking for the stream on {PORT} ({e}); sending where set"); return; }
+        };
+        log::info!("aes67: listening for a mixer asking for the stream (UDP {PORT})");
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { std::thread::sleep(Duration::from_millis(200)); continue };
+            let std::net::IpAddr::V4(ip) = from.ip() else { continue };
+            let now = Instant::now();
+            let all: Vec<_> = slots().lock().map(|s| s.values().cloned().collect()).unwrap_or_default();
+            for s in all { s.handle(&buf[..n], ip, now); }
+        }
+    }
+
+    /// Shared, so two decks on one machine both hear the broadcasts.
+    fn bind() -> std::io::Result<UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s.set_reuse_address(true)?;
+        #[cfg(unix)] s.set_reuse_port(true)?;
+        s.set_broadcast(true)?;
+        s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT).into())?;
+        Ok(s.into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pkt(kind: u8, port: u16, lease: u16, player: u8) -> [u8; 12] {
+            let mut p = [0u8; 12];
+            p[..4].copy_from_slice(b"ODAS"); p[4] = 1; p[5] = kind;
+            p[6..8].copy_from_slice(&port.to_be_bytes()); p[8..10].copy_from_slice(&lease.to_be_bytes()); p[10] = player;
+            p
+        }
+
+        #[test]
+        /// The Brick on 169.254.111.209 asks player 2 for its audio: the
+        /// stream goes there on 5006; another mixer's keep doesn't pull it
+        /// away; the lease running out, or a stop, gives it back.
+        fn a_mixer_that_asks_gets_the_stream() {
+            let s = Slot::default();
+            s.player.store(2, Ordering::Relaxed);
+            let brick: Ipv4Addr = "169.254.111.209".parse().unwrap();
+            let other: Ipv4Addr = "169.254.9.9".parse().unwrap();
+            let t = Instant::now();
+            assert!(!s.handle(&pkt(2, 0, 6, 1), brick, t), "a request for player 1 is not ours");
+            assert_eq!(s.dest_at(t), None);
+            assert!(s.handle(&pkt(2, 0, 6, 2), brick, t));
+            assert_eq!(s.dest_at(t), Some(SocketAddrV4::new(brick, 5006)));
+            s.handle(&pkt(1, 0, 6, 2), other, t);
+            assert_eq!(s.dest_at(t), Some(SocketAddrV4::new(brick, 5006)), "keep from another mixer doesn't take it");
+            assert_eq!(s.dest_at(t + Duration::from_secs(7)), None, "the lease ran out");
+            s.handle(&pkt(1, 0, 6, 2), other, t + Duration::from_secs(7));
+            assert_eq!(s.dest_at(t + Duration::from_secs(7)), Some(SocketAddrV4::new(other, 5006)), "nobody had it: keep takes it");
+            s.handle(&pkt(0, 0, 0, 2), brick, t + Duration::from_secs(8));
+            assert!(s.dest_at(t + Duration::from_secs(8)).is_some(), "stop from a mixer that doesn't hold it does nothing");
+            s.handle(&pkt(0, 0, 0, 2), other, t + Duration::from_secs(8));
+            assert_eq!(s.dest_at(t + Duration::from_secs(8)), None, "the holder's stop ends it");
+            s.handle(&pkt(2, 6000, 6, 2), brick, t);
+            assert_eq!(s.dest_at(t), Some(SocketAddrV4::new(brick, 6000)), "a port named is used");
+        }
     }
 }

@@ -6567,6 +6567,12 @@ fn aes67_mixer_host() -> Option<std::net::Ipv4Addr> {
 #[cfg(target_arch = "wasm32")]
 fn aes67_mixer_host() -> Option<std::net::Ipv4Addr> { None }
 
+/// The mixer that asked for this deck's audio (ODAS), wherever it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn asking_mixer() -> Option<std::net::Ipv4Addr> { audio_aes67::odas::mixer() }
+#[cfg(target_arch = "wasm32")]
+fn asking_mixer() -> Option<std::net::Ipv4Addr> { None }
+
 /// Where `forward = ["auto"]` sends: every other OpenDeck heard on Link and
 /// the AES67 mixer, each at the hub port.
 fn auto_forward_targets(peers: &[(u8, std::net::Ipv4Addr)], me: u8, mixer: Option<std::net::Ipv4Addr>) -> Vec<std::net::SocketAddr> {
@@ -6990,6 +6996,15 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
 
     // ── 4. Start ProDJ Link listener (optional — app runs fine without it) ────────
     let link = if player_auto { prodj::LinkState::auto(player) } else { prodj::LinkState::new(player) };
+    // A mixer asks for a deck's audio by its Link player number (ODAS).
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var("OPENDECK_OUT").is_ok_and(|v| v.eq_ignore_ascii_case("aes67")) {
+        let (link, layer) = (Arc::clone(&link), cfg.layer.unwrap_or(0));
+        let _ = std::thread::Builder::new().name("aes67-player".into()).spawn(move || loop {
+            audio_aes67::odas::set_player(layer, link.player());
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
     // Serve our music folder to the other decks as a Link media source (dbserver
     // + NFS, like a CDJ with a stick in it).  OPENDECK_SERVE=0 disables; a port
     // we cannot bind (111 needs privilege on Linux) just logs and skips.
@@ -7079,8 +7094,10 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
         // `forward = ["auto"]`: keep the targets current from Link.
         if file.surface.iter().any(|s| s.midi.as_ref().is_some_and(|m| m.forward.iter().any(|a| a.trim().eq_ignore_ascii_case(surface::midi::AUTO)))) {
             let link = Arc::clone(&link);
-            let mixer = aes67_mixer_host();
+            let set = aes67_mixer_host();
             let _ = std::thread::Builder::new().name("surface-fwd-auto".into()).spawn(move || loop {
+                // The mixer that asked for this deck's audio, else the one it was set to send to.
+                let mixer = asking_mixer().or(set);
                 surface::midi::set_auto_targets(auto_forward_targets(&link.opendeck_peers(), link.player(), mixer));
                 std::thread::sleep(std::time::Duration::from_secs(2));
             });
