@@ -196,10 +196,11 @@ impl MidiSurface {
         let udp = s.midi.as_ref().and_then(|m| m.udp.clone());
         let hid = s.midi.as_ref().and_then(|m| m.hid.clone());
         let fwd = Arc::new(Forward::new(&s.name, s.midi.as_ref().map(|m| m.forward.as_slice()).unwrap_or(&[])));
-        let mapper = Mapper::new(&s, deck);
+        let mapper = Arc::new(Mutex::new(Mapper::new(&s, deck)));
+        if let Ok(mut all) = Self::pickers().lock() { all.push(Arc::downgrade(&mapper)); }
         let leds = s.led.iter().filter(|l| l.deck.is_none_or(|d| d == deck)).cloned().collect::<Vec<_>>();
         let led_state = vec![None; leds.len()];
-        MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
+        MidiSurface { name: s.name, port, mapper, tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
             udp, #[cfg(not(target_arch = "wasm32"))] net: None,
             hid, #[cfg(target_os = "linux")] hid_dev: None, reopened: false, fwd }
     }
@@ -414,6 +415,15 @@ impl MidiSurface {
         }
     }
 
+    /// Every surface's mapper in this process, for the deck picker's sync:
+    /// a dual deck's layers each run a picker on the same knob, in one
+    /// process, with forwarding on layer A only, so a sync goes to the
+    /// others here directly.
+    fn pickers() -> &'static Mutex<Vec<std::sync::Weak<Mutex<Mapper>>>> {
+        static ALL: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<Mutex<Mapper>>>>> = std::sync::OnceLock::new();
+        ALL.get_or_init(Default::default)
+    }
+
     /// The deck picker's share of the tick: frame the picked deck at the
     /// start, take syncs the fed decks sent back (and pass them on to all of
     /// them), and when this deck is picked, report its browser opening or
@@ -430,6 +440,13 @@ impl MidiSurface {
         if let Some(e) = ev { let _ = self.tx.send(e); }
         let Some(msg) = sync else { return };
         log::debug!("surface {}: deck picker: browser {}", self.name, if msg[2] > 0 { "open" } else { "closed" });
+        if let Ok(mut all) = Self::pickers().lock() {
+            all.retain(|w| w.strong_count() > 0);
+            for m in all.iter().filter_map(std::sync::Weak::upgrade) {
+                if Arc::ptr_eq(&m, &self.mapper) { continue; }
+                if let Ok(mut m) = m.lock() { m.picker.sync(msg[2]); }
+            }
+        }
         self.fwd.send(&msg);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(net) = &self.net {
@@ -718,6 +735,44 @@ mod hub_tests {
         let mut lamps = Vec::new();
         for _ in 0..200 { lamps = m.fwd.take_lamps(); if !lamps.is_empty() { break; } std::thread::sleep(Duration::from_millis(10)); }
         assert_eq!(lamps, vec![vec![0x91, 1, 0x7F]], "deck B's PLAY lamp, relayed to this controller");
+    }
+
+    /// A dual deck (an R36 with the S2): both layers' surfaces in one
+    /// process, forwarding off on B.  B is picked and opens its browser;
+    /// when it closes, A's picker hears it directly, so the next turn picks
+    /// on both.
+    #[test]
+    fn a_dual_decks_layers_share_the_picker_in_process() {
+        let toml = "[[surface]]\nname = \"s2\"\nlike = \"s2\"\ndecks = 2\n[surface.midi]\nudp = \"127.0.0.1:0\"\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("controllers.toml");
+        std::fs::write(&p, toml).unwrap();
+        let mk = |d: Deck| {
+            let s = super::super::load(Some(&p)).surface.into_iter().find(|s| s.name == "s2").unwrap();
+            let (tx, rx) = mpsc::channel();
+            let ind = Arc::new(Indicators::default());
+            let mut m = MidiSurface::new(s, d, tx, Arc::clone(&ind));
+            m.reconcile(&[]);
+            (m, rx, ind)
+        };
+        let (mut a, rxa, _ia) = mk(Deck::A);
+        let (mut b, rxb, ib) = mk(Deck::B);
+        let hub = Hub::new("127.0.0.1:0", vec![a.udp_addr().unwrap(), b.udp_addr().unwrap()]).unwrap();
+        let all = |rx: &mpsc::Receiver<Event>| { let mut v = Vec::new(); while let Ok(e) = rx.recv_timeout(Duration::from_millis(150)) { v.push(format!("{e:?}")); } v.join(" ") };
+        a.refresh_leds(); b.refresh_leds();
+        let _ = (all(&rxa), all(&rxb));
+        hub.forward(&[0xB2, 4, 1]);                       // turn: B picked
+        hub.forward(&[0x92, 1, 0x7F]); hub.forward(&[0x82, 1, 0]);   // push: B's browser opens
+        assert!(all(&rxb).contains("ShowBrowse(true)"));
+        let _ = all(&rxa);
+        ib.store(super::super::bit::BROWSING);
+        b.refresh_leds();
+        std::thread::sleep(Duration::from_millis(450));
+        ib.store(0);                                      // B loaded a track: its browser closed
+        b.refresh_leds();
+        hub.forward(&[0xB2, 4, 1]);                       // turn: picks again, on both
+        assert!(all(&rxa).contains("BrowsePicked(true)"), "A heard B's browser close and takes the pick");
+        assert!(all(&rxb).contains("BrowsePicked(false)"));
     }
 
     #[test]
