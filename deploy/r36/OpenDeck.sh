@@ -24,11 +24,18 @@ mkdir -p music
 # ── The OTG port as a host (USB Ethernet, audio, MIDI, keyboards) ────────────
 # EmuELEC leaves the RK3326's OTG port in device mode, where nothing plugged
 # into it is seen.  Host mode, unless USB Link has made it a device.
+# Only when it isn't a host already: writing "host" again resets the port,
+# and whatever is on it (the USB Ethernet adapter, the S2) drops off and comes
+# back later or not at all.  Every OpenDeck start took the R36 off the
+# network that way (2026-12-21); remote.sh has set host mode at boot anyway.
 if [ -z "$(cat /sys/kernel/config/usb_gadget/*/UDC 2>/dev/null)" ]; then
+  switched=""
   for m in /sys/devices/platform/*/*usb2-phy*/otg_mode /sys/devices/platform/*usb*/otg_mode; do
-    [ -e "$m" ] && echo host > "$m" 2>/dev/null
+    [ -e "$m" ] || continue
+    grep -qx host "$m" 2>/dev/null && continue
+    echo host > "$m" 2>/dev/null && switched=1
   done
-  sleep 2   # the port's devices enumerate
+  [ -n "$switched" ] && sleep 2   # the port's devices enumerate
 fi
 
 # ── Updates from a USB stick (no card swap) ──────────────────────────────────
