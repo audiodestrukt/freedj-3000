@@ -111,6 +111,15 @@ What bit us, in the order it did:
   read/64, error -71`, the device seen as full-speed); the same adapter
   plugged in directly came up at high speed. Use a hub with its own supply,
   not a cable that feeds 5 V into the port.
+- **A powered 7-port hub (`0a05:7211`, three 4-port hubs inside) came up
+  at full speed too** (2026-12-21): `usb 1-1: new full-speed USB device`
+  for the hub itself, so everything behind it ran at 12 Mbit/s. The
+  Traktor S2 MK2 is high-speed only: it enumerated (`17cc:1320`) but with
+  `config 0 descriptor??` and no HID interface, so OpenDeck never saw it;
+  the AX88179 behind it logged `Failed to write reg ... -32` before coming
+  up. The S2 plugged straight into the port works. Whatever sits between
+  the port and the S2 must come up at high speed (`new high-speed USB
+  device` in dmesg).
 - `zed_gadget.service` is not a USB gadget: it is a low-battery watcher
   (powers off below 3.4 V when not charging).
 - ModemManager on the computer probes the ACM serial port for a while after
