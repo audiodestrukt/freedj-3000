@@ -1528,6 +1528,7 @@ impl DeckApp {
     /// The only place input changes deck state.  Every source — keyboard,
     /// touch, later MIDI and scripts — ends up here.
     fn apply(&mut self, ev: Event) {
+        let ev = ev.unmine();
         log::debug!("event: {ev:?}");
         // A FOLLOW deck mirrors another player: nothing here moves it.
         if self.follow.is_some() && matches!(ev, Event::Deck(_) | Event::Load { .. } | Event::LoadData { .. } | Event::LoadFailed { .. }) { return; }
@@ -1545,6 +1546,7 @@ impl DeckApp {
                     Err(e) => log::warn!("load {name}: {e:#}"),
                 }
             }
+            Event::Mine(e) => self.apply(*e),   // (already unwrapped above)
             Event::LoadFailed { name, why } => {
                 log::warn!("load {name}: {why}");
                 if self.fetching.as_deref() == Some(name.as_str()) {
@@ -6684,7 +6686,7 @@ pub fn desktop_main() -> Result<()> {
         // and analysis starved A's audio thread for 25-38 ms at every start
         // otherwise.
         let mut configs = vec![Config { track: path, player, default_player: 1, deck_channel, link_send, browse_root: browse_root.clone(),
-                                        autoplay: false, controllers, host: None, follow, audio_device: None, audio_channels: None, layer: Some(0), flip_view }];
+                                        autoplay: false, controllers: controllers.clone(), host: None, follow, audio_device: None, audio_channels: None, layer: Some(0), flip_view }];
         for (k, t) in layers.into_iter().enumerate() {
             let i = k + 1;
             // Each layer's Link number: B's as given, else the ones after
@@ -6693,7 +6695,9 @@ pub fn desktop_main() -> Result<()> {
             let p = if i == 1 { player_b.or(player.map(|p| p % 4 + 1)) } else { player.map(|p| (p - 1 + i as u8) % 4 + 1) };
             // The others start paused at their cue, so they don't start together.
             configs.push(Config { track: Some(t), player: p, default_player: i as u8 + 1, deck_channel: i as u8, link_send, browse_root: browse_root.clone(),
-                                  autoplay: false, controllers: None, host: None, follow: None,
+                                  // The same controller file: a two-deck controller (the S2) drives
+                                  // layer B from its right half (its deck = "B" controls).
+                                  autoplay: false, controllers: controllers.clone(), host: None, follow: None,
                                   audio_device: if i == 1 { audio_b.clone() } else { None }, audio_channels: if i == 1 { audio_ch_b.flatten() } else { None },
                                   layer: Some(i as u8), flip_view });
         }
@@ -7011,7 +7015,14 @@ fn build(cfg: Config, platform: Platform) -> Result<DeckApp> {
     // owns the hardware itself (Overdeck): its decks must not grab the
     // controller it reads, or one press would play two decks.
     if surfaces_enabled(std::env::var("OPENDECK_SURFACES").ok().as_deref()) {
-        surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+        let mut file = surface::load(cfg.controllers.as_deref());
+        // A dual deck's layers B, C, D open the same controllers for their own
+        // half; only layer A forwards them on (else a mixer got every message
+        // twice: each encoder click two steps).
+        if cfg.layer.is_some_and(|l| l > 0) {
+            for s in &mut file.surface { if let Some(m) = &mut s.midi { m.forward.clear(); } }
+        }
+        surface::start(file, deck, event_tx, Arc::clone(&indicators));
     } else {
         log::info!("controllers: none (OPENDECK_SURFACES=off: the host owns them)");
     }
@@ -7349,6 +7360,30 @@ mod dual_deck_tests {
         Layers::between_frames(&mut dual);
         dual.decks[0].apply_queued();
         assert!(playing(&dual.decks[0]), "A in front again: A's");
+    }
+
+    /// A two-deck controller (the S2) on a dual deck: its left half's
+    /// controls (tagged deck = "A", so they come as Event::Mine) stay on
+    /// layer A even with B on the screen; an untagged control still goes to
+    /// the layer in front.
+    #[test]
+    fn a_two_deck_controllers_left_half_stays_on_deck_a() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = deck(20.0);
+        a.event_rx = rx;
+        let mut dual = DualDeck::new(vec![a, deck(20.0)]);
+        let playing = |d: &DeckApp| d.audio.playing.load(Ordering::Relaxed);
+        dual.active = 1;   // B in front
+        tx.send(Event::Mine(Box::new(Event::Deck(ControlEvent::PlayPause)))).unwrap();
+        Layers::between_frames(&mut dual);
+        dual.decks[0].apply_queued();
+        for e in std::mem::take(&mut dual.decks[1].events) { dual.decks[1].apply(e); }
+        assert!(playing(&dual.decks[0]), "the S2's left PLAY plays A");
+        assert!(!playing(&dual.decks[1]), "not B, though B is in front");
+        tx.send(Event::Deck(ControlEvent::PlayPause)).unwrap();   // untagged
+        Layers::between_frames(&mut dual);
+        for e in std::mem::take(&mut dual.decks[1].events) { dual.decks[1].apply(e); }
+        assert!(playing(&dual.decks[1]), "an untagged control: the layer in front");
     }
 
     /// The deck's own keys and pad buttons act on the layer in front: B's

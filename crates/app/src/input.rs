@@ -26,6 +26,16 @@ pub enum Event {
     /// The fetch for a `LoadData` failed (a catalogue download): the LOADING
     /// readout it showed comes down and the deck says so.
     LoadFailed { name: String, why: String },
+    /// From a control that belongs to one deck (`deck = "A"` on a two-deck
+    /// controller such as the S2): for the layer whose surface sent it, never
+    /// routed to the layer in front the way a one-deck controller's events
+    /// are.  Unwrapped when applied.
+    Mine(Box<Event>),
+}
+
+impl Event {
+    /// The event inside a [`Event::Mine`], or this one.
+    pub fn unmine(self) -> Event { match self { Event::Mine(e) => e.unmine(), e => e } }
 }
 
 /// A whole audio file in memory.

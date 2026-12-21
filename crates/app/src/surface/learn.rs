@@ -997,7 +997,7 @@ mod tests {
 
         // And the file it wrote then drives the deck: the learned note is PLAY.
         let mut m = super::super::map::Mapper::new(ddj, Deck::B);
-        assert!(m.note_on(0, 0x0B, 127).iter().any(|e| matches!(e, crate::input::Event::Deck(crate::input::ControlEvent::PlayPause))));
+        assert!(m.note_on(0, 0x0B, 127).into_iter().any(|e| matches!(e.unmine(), crate::input::Event::Deck(crate::input::ControlEvent::PlayPause))));
 
         let before = std::fs::read_to_string(&path).unwrap();
         save(&path, &before, "fresh", "Fresh", &[], None, None).unwrap();

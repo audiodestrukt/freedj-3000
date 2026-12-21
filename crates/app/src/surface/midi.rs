@@ -47,6 +47,8 @@ pub struct MidiSurface {
     hid: Option<String>,
     #[cfg(target_os = "linux")]
     hid_dev: Option<HidDev>,
+    /// The S2 went away: the next open starts its lamp reports afresh.
+    reopened: bool,
     /// `[surface.midi] forward`: every message also goes here.
     fwd: Arc<Forward>,
 }
@@ -121,12 +123,39 @@ impl Forward {
     }
 }
 
-/// An open S2 MK2: its lamps' writer, and whether its reader still runs.
+/// An open S2 MK2: its lamps (shared, see [`shared_lamps`]), and whether
+/// its reader still runs.
 #[cfg(target_os = "linux")]
 struct HidDev {
-    writer: opendeck_midihub::s2::hidraw::Writer,
-    lamps: opendeck_midihub::s2::Lamps,
+    lamps: Arc<Mutex<SharedLamps>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One S2's two lamp reports and the writer they go out on.
+#[cfg(target_os = "linux")]
+struct SharedLamps {
+    lamps: opendeck_midihub::s2::Lamps,
+    writer: opendeck_midihub::s2::hidraw::Writer,
+}
+
+/// The lamps of the S2 at `path`, shared by every surface in this process
+/// that drives it.  A dual deck opens the S2 once per layer (A drives the
+/// left half, B the right), and each writes whole reports: with a report
+/// each, every write put the other layer's lamps out.  `fresh` (a surface
+/// that just opened the device) starts the reports again, all off.
+#[cfg(target_os = "linux")]
+fn shared_lamps(path: &std::path::Path, writer: opendeck_midihub::s2::hidraw::Writer, fresh_if_dead: bool) -> Arc<Mutex<SharedLamps>> {
+    use std::collections::HashMap;
+    static ALL: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Mutex<SharedLamps>>>>> = std::sync::OnceLock::new();
+    let mut all = ALL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    match all.get(path) {
+        Some(l) if !fresh_if_dead => Arc::clone(l),
+        _ => {
+            let l = Arc::new(Mutex::new(SharedLamps { lamps: opendeck_midihub::s2::Lamps::new(), writer }));
+            all.insert(path.to_path_buf(), Arc::clone(&l));
+            l
+        }
+    }
 }
 
 /// The UDP side of a hub-fed surface.
@@ -172,7 +201,7 @@ impl MidiSurface {
         let led_state = vec![None; leds.len()];
         MidiSurface { name: s.name, port, mapper: Arc::new(Mutex::new(mapper)), tx, ind, leds, led_state, input: None, output: None, connected_to: None, announced_missing: false,
             udp, #[cfg(not(target_arch = "wasm32"))] net: None,
-            hid, #[cfg(target_os = "linux")] hid_dev: None, fwd }
+            hid, #[cfg(target_os = "linux")] hid_dev: None, reopened: false, fwd }
     }
 
     /// Connect if the port is there and we are not; drop a connection whose
@@ -247,12 +276,12 @@ impl MidiSurface {
     /// through the same mapper as a port's messages.
     #[cfg(target_os = "linux")]
     fn open_hid(&mut self) {
-        use opendeck_midihub::s2::{hidraw, Decoder, Lamps, PID, VID};
+        use opendeck_midihub::s2::{hidraw, Decoder, PID, VID};
         use std::sync::atomic::{AtomicBool, Ordering};
         if let Some(d) = &self.hid_dev {
             if d.alive.load(Ordering::Relaxed) { return; }
             log::warn!("surface {}: S2 MK2 unplugged", self.name);
-            self.hid_dev = None; self.connected_to = None;
+            self.hid_dev = None; self.connected_to = None; self.reopened = true;
             self.led_state.iter_mut().for_each(|s| *s = None);
         }
         let Some(path) = hidraw::find(VID, PID) else {
@@ -289,7 +318,11 @@ impl MidiSurface {
         self.connected_to = Some(path.display().to_string());
         self.announced_missing = false;
         self.led_state.iter_mut().for_each(|s| *s = None);
-        self.hid_dev = Some(HidDev { writer, lamps: Lamps::new(), alive });
+        // The first surface to open it (or the first after it was unplugged)
+        // starts the lamp reports; another layer's surface shares them.
+        let lamps = shared_lamps(&path, writer, self.reopened);
+        self.reopened = false;
+        self.hid_dev = Some(HidDev { lamps, alive });
     }
 
     /// The S2 is read through hidraw, Linux only for now.  The built-in
@@ -350,11 +383,12 @@ impl MidiSurface {
         if self.hid_dev.is_some() {
             let msgs = self.led_changes();
             let relayed = self.fwd.take_lamps();
-            let Some(d) = &mut self.hid_dev else { return };
-            for m in msgs { d.lamps.midi(&m); }
-            for m in relayed { d.lamps.midi(&m); }
-            for r in d.lamps.reports() {
-                if let Err(e) = d.writer.send(&r) { log::debug!("surface {}: lamps: {e}", self.name); }
+            let Some(d) = &self.hid_dev else { return };
+            let Ok(mut sh) = d.lamps.lock() else { return };
+            for m in msgs { sh.lamps.midi(&m); }
+            for m in relayed { sh.lamps.midi(&m); }
+            for r in sh.lamps.reports() {
+                if let Err(e) = sh.writer.send(&r) { log::debug!("surface {}: lamps: {e}", self.name); }
             }
             return;
         }
@@ -453,7 +487,7 @@ mod tests {
     fn ev(m: &mut Mapper, msg: &[u8]) -> Option<CE> {
         let evs = decode(m, msg);
         assert!(evs.len() <= 1, "{evs:?}");
-        evs.into_iter().find_map(|e| match e { Event::Deck(d) => Some(d), _ => None })
+        evs.into_iter().find_map(|e| match e.unmine() { Event::Deck(d) => Some(d), _ => None })
     }
 
     #[test]
@@ -599,7 +633,7 @@ mod hub_tests {
     }
 
     fn next(rx: &mpsc::Receiver<Event>, wait: Duration) -> Option<CE> {
-        match rx.recv_timeout(wait) { Ok(Event::Deck(d)) => Some(d), _ => None }
+        match rx.recv_timeout(wait).map(Event::unmine) { Ok(Event::Deck(d)) => Some(d), _ => None }
     }
 
     #[test]
@@ -710,7 +744,7 @@ mod s2_tests {
     fn short() -> Vec<u8> { let mut r = vec![0u8; 17]; r[0] = 1; r }
     fn long() -> Vec<u8> { let mut r = vec![0u8; 51]; r[0] = 2; r }
     fn run(m: &mut Mapper, d: &mut Decoder, r: &[u8]) -> Vec<CE> {
-        d.report(r).iter().flat_map(|msg| decode(m, msg)).filter_map(|e| match e { Event::Deck(c) => Some(c), _ => None }).collect()
+        d.report(r).iter().flat_map(|msg| decode(m, msg)).filter_map(|e| match e.unmine() { Event::Deck(c) => Some(c), _ => None }).collect()
     }
 
     #[test]

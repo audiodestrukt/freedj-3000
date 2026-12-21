@@ -34,6 +34,8 @@ struct ButtonBind {
     pin: Option<u8>,
     action: Action,
     shift: bool,
+    /// Tagged `deck = "A"` / `"B"`: its events stay on its own layer.
+    tagged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,7 @@ struct EncoderBind {
     scale: f32,
     action: Action,
     shift: bool,
+    tagged: bool,
     /// With `scale` below 1: the part of a step not sent yet, so 0.25 is one
     /// step every four ticks rather than every tick rounded up to one.
     carry: f32,
@@ -60,6 +63,7 @@ struct FaderBind {
     invert: bool,
     center_detent: bool,
     action: Action,
+    tagged: bool,
     /// Last MSB seen, for 14-bit pairs.
     msb: u8,
 }
@@ -175,16 +179,17 @@ impl Mapper {
             pin: b.pin,
             action: b.action().expect("validated at parse"),
             shift: b.shift,
+            tagged: b.deck.is_some(),
         }).collect();
         let encoders = s.encoder.iter().filter(|e| deck_ok(e.deck, deck)).map(|e| EncoderBind {
             cc: e.cc.map(|c| (c, e.channel)), mode: e.cc_mode, pins: e.pins, reverse: e.reverse, scale: e.scale,
-            action: e.action().expect("validated at parse"), shift: e.shift, carry: 0.0,
+            action: e.action().expect("validated at parse"), shift: e.shift, tagged: e.deck.is_some(), carry: 0.0,
         }).collect();
         let faders = s.fader.iter().filter(|f| deck_ok(f.deck, deck)).filter_map(|f| Some(FaderBind {
             cc: if f.pitch_bend { 0 } else { f.cc? },
             bend: f.pitch_bend.then(|| f.bend_range.unwrap_or([-8192, 8191])),
             cc_lsb: f.cc_lsb, channel: f.channel, invert: f.invert, center_detent: f.center_detent,
-            action: f.action().expect("validated at parse"), msb: 0,
+            action: f.action().expect("validated at parse"), tagged: f.deck.is_some(), msb: 0,
         })).collect();
         Mapper { buttons, encoders, faders, shift: false, held: Vec::new(), picker: Picker::new(s, deck) }
     }
@@ -202,8 +207,8 @@ impl Mapper {
         for &i in &idx {
             let action = self.buttons[i].action.clone();
             if action == Action::Shift { self.shift = true; }
-            if action == Action::DeckPickPush { out.extend(self.picker.press()); continue; }
-            out.extend(press_events(&action));
+            if action == Action::DeckPickPush { out.extend(mine(self.picker.press(), true)); continue; }
+            out.extend(mine(press_events(&action), self.buttons[i].tagged));
         }
         if !idx.is_empty() && !as_note_off {
             self.held.retain(|(k, _)| *k != key);
@@ -219,8 +224,8 @@ impl Mapper {
         for i in idx {
             let action = self.buttons[i].action.clone();
             if action == Action::Shift { self.shift = false; }
-            if action == Action::DeckPickPush { out.extend(self.picker.release()); continue; }
-            out.extend(release_events(&action));
+            if action == Action::DeckPickPush { out.extend(mine(self.picker.release(), true)); continue; }
+            out.extend(mine(release_events(&action), self.buttons[i].tagged));
         }
         out
     }
@@ -235,16 +240,17 @@ impl Mapper {
         for i in chosen {
             let e = &mut self.encoders[i];
             let d = if e.reverse { -steps } else { steps };
-            if e.action == Action::DeckPick { out.extend(self.picker.turn(d)); continue; }
+            if e.action == Action::DeckPick { out.extend(mine(self.picker.turn(d), true)); continue; }
+            let tagged = e.tagged;
             if e.scale < 1.0 && matches!(e.action, Action::Jog | Action::Browse) {
                 // Less than a step per tick: add up, send the whole steps.
                 if e.carry != 0.0 && (e.carry > 0.0) != (d > 0) { e.carry = 0.0; }   // turned back
                 e.carry += d as f32 * e.scale;
                 let whole = e.carry.trunc();
                 e.carry -= whole;
-                if whole != 0.0 { out.extend(delta_events(&e.action, whole as i32, 1.0)); }
+                if whole != 0.0 { out.extend(mine(delta_events(&e.action, whole as i32, 1.0), tagged)); }
             } else {
-                out.extend(delta_events(&e.action, d, e.scale));
+                out.extend(mine(delta_events(&e.action, d, e.scale), tagged));
             }
         }
         out
@@ -256,7 +262,7 @@ impl Mapper {
         for f in &self.faders {
             if !f.matches(key) { continue; }
             let p = if f.invert { 1.0 - v } else { v };
-            out.extend(abs_events(&f.action, p.clamp(0.0, 1.0)));
+            out.extend(mine(abs_events(&f.action, p.clamp(0.0, 1.0)), f.tagged));
         }
         out
     }
@@ -324,6 +330,14 @@ impl Mapper {
             .filter(|(_, b)| b.matches(key, as_note_off)).map(|(i, _)| i).collect();
         layer(&cands, |i| self.buttons[i].shift, self.shift)
     }
+}
+
+/// Events from a deck-tagged control (or the deck picker) are wrapped in
+/// [`Event::Mine`]: on a dual deck they stay on the layer the control
+/// belongs to.  Untagged controls (a one-deck controller) follow the layer
+/// in front, as before.
+fn mine(evs: Vec<Event>, tagged: bool) -> Vec<Event> {
+    if tagged { evs.into_iter().map(|e| Event::Mine(Box::new(e))).collect() } else { evs }
 }
 
 /// Shift layering: while SHIFT is held, bindings marked `shift` win and
@@ -501,7 +515,7 @@ mod tests {
     }
 
     fn decks(evs: Vec<Event>) -> Vec<CE> {
-        evs.into_iter().filter_map(|e| match e { Event::Deck(d) => Some(d), _ => None }).collect()
+        evs.into_iter().filter_map(|e| match e.unmine() { Event::Deck(d) => Some(d), _ => None }).collect()
     }
 
     const BOARD: &str = r#"
