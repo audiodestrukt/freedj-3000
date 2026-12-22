@@ -10,8 +10,13 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 opendeck-app = { path = "../app" }
-overdeck-display = { git = "https://github.com/audiodestrukt/freedj-overdeck", rev = "64691fc" }
+overdeck-display = { git = "https://github.com/audiodestrukt/freedj-overdeck", rev = "b993e7f" }
 nih_plug     = { git = "https://github.com/robbert-vdh/nih-plug.git", default-features = false, features = ["vst3"] }
 log          = { workspace = true }
 env_logger   = { workspace = true }
 libc         = "0.2"   # pin the library in memory (dladdr + dlopen RTLD_NODELETE)
+
+[features]
+# The deck's screen in software (SDL) when wgpu can't draw off-screen: a
+# handheld whose GL driver wgpu can't open (the R36's libmali).  Needs libSDL2.
+sdl = ["opendeck-app/renderer-sdl"]

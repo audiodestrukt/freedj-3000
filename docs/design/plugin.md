@@ -27,6 +27,17 @@ process:
 - **Window.**  The deck's own window (the desktop UI, wgpu + winit), not
   inside the host's plugin window.  BROWSE, LOAD, PLAY, CUE and the rest
   work as on the desktop.
+- **Or the host's screen.**  A host that shows decks' screens in its own
+  (Overdeck's display contract: a shared-memory frame named in
+  `OVERDECK_DISPLAY`) gets no window.  The deck draws each frame off-screen
+  and copies it in, and plays back the touches the host writes as its own
+  pointer.  This needs no window system either: with no X11 or Wayland (a
+  handheld under KMSDRM) `DeckHost` runs a loop without winit that drives
+  the decks and draws their screens.  The renderer is wgpu off-screen.  With
+  the plugin's `sdl` feature, SDL's software renderer takes over where wgpu
+  can't start (it panics on the R36S's libmali EGL; the panic is caught), or
+  when `OPENDECK_RENDERER=sdl`.  Software draws at 20 frames a second: about
+  40 ms a frame on one of an R36S's Cortex-A35s, with the audio clean.
 - **Any number of instances.**  winit allows one event loop per process, so
   the decks share one: `DeckHost` (crates/app) runs it on a thread of its
   own (`with_any_thread`), started by the first instance.  Each later

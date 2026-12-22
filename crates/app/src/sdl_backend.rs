@@ -34,7 +34,8 @@ use sdl2::event::{Event as SdlEvent, WindowEvent};
 use sdl2::keyboard::Scancode;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::{FPoint, Rect};
-use sdl2::render::{BlendMode, Canvas, ScaleMode, Texture, TextureCreator, Vertex, VertexIndices};
+use sdl2::render::{BlendMode, Canvas, RenderTarget, ScaleMode, Texture, TextureCreator, Vertex, VertexIndices};
+use sdl2::surface::Surface;
 use sdl2::video::{Window, WindowContext};
 use std::collections::HashMap;
 use opendeck_types::time::Instant;
@@ -461,9 +462,14 @@ struct SdlPeer {
 /// its needle crosses a pixel every second or so.
 const PEER_OVERVIEW_HZ: f32 = 10.0;
 
-pub struct SdlRenderer {
-    canvas:   Canvas<Window>,
-    tc:       TextureCreator<WindowContext>,
+/// A window's canvas (`T = Window`), or a memory surface's: SDL's software
+/// renderer with no display at all, for a deck drawing into a plugin host's
+/// screen where no GPU path works (`SdlRenderer::offscreen`).
+pub struct SdlRenderer<T: RenderTarget = Window> {
+    canvas:   Canvas<T>,
+    tc:       TextureCreator<T::Context>,
+    /// Off-screen: each finished frame goes here (RGBA, packed rows).
+    sink:     Option<crate::renderer::FrameSink>,
     /// Output size in pixels.
     size:     (u32, u32),
     /// egui textures (font atlas, chrome sprites) by id, with their size.
@@ -508,7 +514,29 @@ pub struct SdlRenderer {
     fb:         Option<crate::fbdev::Fb>,
 }
 
-impl SdlRenderer {
+impl SdlRenderer<Surface<'static>> {
+    /// No window: draw `width` × `height` pixels in software into memory,
+    /// and hand every frame to `sink` (a plugin host showing the deck's
+    /// screen inside its own; see the app's `PluginHost::display`).
+    pub fn offscreen(width: u32, height: u32, waveform: &WaveformCache, sink: crate::renderer::FrameSink) -> Result<Self> {
+        let surface = Surface::new(width, height, PixelFormatEnum::ABGR8888).map_err(|e| anyhow!("SDL surface: {e}"))?;
+        let canvas = surface.into_canvas().map_err(|e| anyhow!("SDL software renderer: {e}"))?;
+        let tc = canvas.texture_creator();
+        let mut r = Self::with_canvas(canvas, tc, waveform)?;
+        r.sink = Some(sink);
+        log::info!("renderer: off-screen {width}x{height}, SDL software");
+        Ok(r)
+    }
+}
+
+impl SdlRenderer<Window> {
+    pub fn new(canvas: Canvas<Window>, waveform: &WaveformCache) -> Result<Self> {
+        let tc = canvas.texture_creator();
+        Self::with_canvas(canvas, tc, waveform)
+    }
+}
+
+impl<T: RenderTarget> SdlRenderer<T> {
     /// `cols` = the track's columns, then its RGB levels (`rgb_for`:
     /// rekordbox's or ours, converted once here, not per frame), then the
     /// overall waveform's RGB data (`preview_for`).
@@ -564,15 +592,14 @@ impl SdlRenderer {
         self.cols.extend(prev);
     }
 
-    pub fn new(mut canvas: Canvas<Window>, waveform: &WaveformCache) -> Result<Self> {
+    fn with_canvas(mut canvas: Canvas<T>, tc: TextureCreator<T::Context>, waveform: &WaveformCache) -> Result<Self> {
         let size = Self::drawable_size(&canvas)?;
         canvas.set_blend_mode(BlendMode::Blend);
-        let tc = canvas.texture_creator();
         let cols: Vec<u32> = waveform.columns.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let (peak, amp_gain) = display_gain(&cols);
         log::info!("waveform peak {:.2} → display gain {:.2}", peak, amp_gain);
         let mut me = Self {
-            canvas, tc, size,
+            canvas, tc, size, sink: None,
             textures: HashMap::new(),
             verts: Vec::new(),
             num_cols: cols.len() as u32,
@@ -607,7 +634,7 @@ impl SdlRenderer {
 
     /// What we draw into: the logical size when one is set (fullscreen on a
     /// panel of another size), else the output in pixels.
-    fn drawable_size(canvas: &Canvas<Window>) -> Result<(u32, u32)> {
+    fn drawable_size(canvas: &Canvas<T>) -> Result<(u32, u32)> {
         let logical = canvas.logical_size();
         if logical.0 > 0 && logical.1 > 0 { return Ok(logical); }
         canvas.output_size().map_err(|e| anyhow!("SDL output size: {e}"))
@@ -814,7 +841,7 @@ fn unmultiply(c: egui::Color32) -> [u8; 4] {
     [f(r), f(g), f(b), a]
 }
 
-impl Renderer for SdlRenderer {
+impl<T: RenderTarget> Renderer for SdlRenderer<T> {
     fn set_color_mode(&mut self, mode: ColorMode) { self.color_mode = mode; }
     fn set_cols_visible(&mut self, cols: f32) { self.cols_visible = cols; }
     fn surface_size(&self) -> (u32, u32) { self.size }
@@ -962,12 +989,20 @@ impl Renderer for SdlRenderer {
                 }
             }
         }
+        if let Some(sink) = self.sink.as_mut() {
+            if let Ok((w, h)) = self.canvas.output_size() {
+                match self.canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
+                    Ok(px) => sink(&px, w, h, w * 4),
+                    Err(e) => log::warn!("off-screen read pixels: {e}"),
+                }
+            }
+        }
         self.canvas.present();
         crate::perf_accum("present", t_present.elapsed());
     }
 }
 
-impl Drop for SdlRenderer {
+impl<T: RenderTarget> Drop for SdlRenderer<T> {
     fn drop(&mut self) {
         for (_, (t, _)) in self.textures.drain() { unsafe { t.destroy(); } }
         if let Some((t, _, _)) = self.wave_tex.take() { unsafe { t.destroy(); } }

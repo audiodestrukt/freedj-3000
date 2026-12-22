@@ -44,6 +44,9 @@ pub struct LinkState {
     /// Our player number: the one we hold once claimed, the one being tried
     /// while claiming.  Read it with `player()`.
     player:            AtomicU8,
+    /// A FOLLOW deck sharing another deck's number in this process (`ride`):
+    /// that deck's state, whose number `player()` then reports.
+    rides:             std::sync::OnceLock<Arc<LinkState>>,
     /// PLAYER No. AUTO: pick a free number at start-up, as a CDJ set to AUTO
     /// does, and move to another if a device turns out to hold ours.
     pub auto:          bool,
@@ -250,11 +253,23 @@ impl LinkState {
     /// PLAYER No. AUTO, trying `preferred` first.
     pub fn auto(preferred: u8) -> Arc<Self> { Self::build(preferred, true) }
 
-    pub fn player(&self) -> u8 { self.player.load(Ordering::Relaxed) }
+    /// Where player `p`'s track `t` is: the address of the player its
+    /// status names as the source (a track loaded over LINK lives on
+    /// another player's stick), else `p`'s own.  Ask that one for its
+    /// metadata and waveform: the player playing it may have no database.
+    pub fn track_ip(&self, p: u8, t: opendeck_link::prodj::TrackRef) -> Option<Ipv4Addr> {
+        let peers = self.peers.lock().ok()?;
+        (t.player != 0).then(|| peers.get(&t.player).copied()).flatten().or_else(|| peers.get(&p).copied())
+    }
+
+    pub fn player(&self) -> u8 {
+        match self.rides.get() { Some(h) => h.player(), None => self.player.load(Ordering::Relaxed) }
+    }
 
     fn build(player: u8, auto: bool) -> Arc<Self> {
         Arc::new(Self {
             player: AtomicU8::new(player),
+            rides: std::sync::OnceLock::new(),
             auto,
             preferred: player,
             claimed: AtomicBool::new(false),
@@ -991,6 +1006,32 @@ static HUB: Mutex<Vec<(u16, Arc<Mutex<Vec<Handler>>>)>> = Mutex::new(Vec::new())
 /// players start.
 pub fn share_ports() { SHARE_PORTS.store(true, Ordering::Relaxed); }
 
+/// The first FOLLOW deck of this process (with `share_ports`), whose Link
+/// number the later ones share.
+static FOLLOW_HOST: Mutex<Option<Arc<LinkState>>> = Mutex::new(None);
+
+/// A FOLLOW deck only announces itself (to be sent status) and asks players'
+/// databases, under a player number.  Several in one process (an Overdeck
+/// mixing several players) need not take a number each: there are only four
+/// on a network with an older player, and the players themselves hold most.
+/// So with `share_ports` on, the first FOLLOW deck claims one as usual and
+/// each later one uses it: it starts no sender, and `player()` reports the
+/// first's number.  The shared ports already hand every packet to each deck.
+/// True when `link` rides on an earlier deck (then start no sender for it).
+pub fn ride(link: &Arc<LinkState>) -> bool {
+    if !SHARE_PORTS.load(Ordering::Relaxed) { return false; }
+    let mut host = FOLLOW_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    match &*host {
+        Some(h) if !Arc::ptr_eq(h, link) => {
+            let _ = link.rides.set(Arc::clone(h));
+            log::info!("ProDJ Link: this FOLLOW deck shares the Link number of this process's first one (no claim of its own)");
+            true
+        }
+        Some(_) => false,
+        None => { *host = Some(Arc::clone(link)); false }
+    }
+}
+
 /// The handlers a shared port's packets go to; None (and the handler kept)
 /// when the port already has a listener, Some for the first player, whose
 /// listener thread is to call them all.
@@ -1570,6 +1611,16 @@ impl StatusRx {
         if let Ok(mut m) = link.peer_status.lock() { m.insert(st.player, st); }
         if let Ok(mut m) = link.peer_heard.lock() { m.entry(st.player).or_default().status_at = Some(Instant::now()); }
         if st.player == link.player() { return out; }
+        // Where it is, from its status too: a network that loses the
+        // players' broadcasts on the way here (a mesh node, an access point
+        // dropping them) still carries the status they unicast to us, and
+        // without an address nothing loads from the player.
+        if let (SocketAddr::V4(f), Ok(mut peers)) = (addr, link.peers.lock()) {
+            if !peers.contains_key(&st.player) {
+                peers.insert(st.player, *f.ip());
+                log::info!("ProDJ Link: player {} at {} (from its status: no keep-alive heard)", st.player, f.ip());
+            }
+        }
 
         let changed = last.get(&st.player).map_or(true, |p| {
             p.play != st.play || p.master != st.master || p.sync != st.sync
@@ -2307,7 +2358,7 @@ impl ProDjSender {
 
 #[cfg(test)]
 mod claim_tests {
-    use super::{pick_number, six_player_ok, ClaimAction, ClaimGuard, Duration, Instant, LinkNet, LinkState, MasterBeats};
+    use super::{ClaimAction, ClaimGuard, Duration, FOLLOW_HOST, Instant, LinkNet, LinkState, MasterBeats, pick_number, ride, share_ports, six_player_ok};
 
     /// The tester's "SYNC doesn't keep sync" on Wi-Fi: beats that arrive
     /// 20 ms late, jittered 0-40 ms and held for the ~102 ms beacon.  Taken
@@ -2421,6 +2472,32 @@ mod claim_tests {
     use opendeck_link::ProDjLink;
     use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_tracks_data_is_asked_of_the_player_whose_stick_it_is_on() {
+        use opendeck_link::prodj::TrackRef;
+        let link = LinkState::new(4);
+        link.peers.lock().unwrap().extend([(2u8, Ipv4Addr::new(192, 168, 68, 57)), (3, Ipv4Addr::new(192, 168, 68, 64))]);
+        let t = |player| TrackRef { player, slot: 3, kind: 1, id: 4 };
+        assert_eq!(link.track_ip(2, t(3)), Some(Ipv4Addr::new(192, 168, 68, 64)), "loaded over LINK from player 3: ask 3");
+        assert_eq!(link.track_ip(2, t(2)), Some(Ipv4Addr::new(192, 168, 68, 57)), "its own stick");
+        assert_eq!(link.track_ip(2, t(0)), Some(Ipv4Addr::new(192, 168, 68, 57)), "no source named: the player");
+        assert_eq!(link.track_ip(2, t(5)), Some(Ipv4Addr::new(192, 168, 68, 57)), "a source not heard: the player");
+    }
+
+    #[test]
+    fn a_later_follow_deck_shares_the_first_ones_link_number() {
+        share_ports();
+        let (a, b) = (LinkState::auto(3), LinkState::auto(3));
+        ride(&a);
+        a.player.store(4, Ordering::Relaxed);     // a claims 4 (or rides a deck that did)
+        assert!(ride(&b), "the second starts no sender");
+        let first = FOLLOW_HOST.lock().unwrap().clone().unwrap();
+        assert!(!ride(&first), "the first keeps its own");
+        assert_eq!(b.player(), a.player(), "and reports the first's number");
+        b.player.store(1, Ordering::Relaxed);
+        assert_eq!(b.player(), a.player(), "whatever its own field says");
+    }
 
     const US: (Ipv4Addr, u16) = (Ipv4Addr::new(169, 254, 1, 1), 40000);
     const LOW: (Ipv4Addr, u16) = (Ipv4Addr::new(169, 254, 0, 9), 41000);
@@ -3230,6 +3307,20 @@ mod listener_tests {
     fn bpm_of(a: &AtomicU32) -> f32 { f32::from_bits(a.load(Ordering::Relaxed)) }
 
     // ── Status (50002) ─────────────────────────────────────────────────────
+
+    /// A player whose keep-alives never come (a network dropping its
+    /// broadcasts) but whose status does is found where the status came from.
+    #[test]
+    fn a_player_heard_only_by_its_status_is_found_at_its_address() {
+        let link = LinkState::new(ME);
+        let mut rx = status_rx(&link);
+        rx.on_packet(&status(2, fields(true, 128.0, 1.0, None, 5)), from(CDJ, PORT_STATUS));
+        assert_eq!(link.peer_ip(2), Some(CDJ));
+        // A keep-alive's address, once known, isn't overridden.
+        link.peers.lock().unwrap().insert(3, Ipv4Addr::new(10, 0, 0, 3));
+        rx.on_packet(&status(3, fields(false, 128.0, 1.0, None, 5)), from(CDJ, PORT_STATUS));
+        assert_eq!(link.peer_ip(3), Some(Ipv4Addr::new(10, 0, 0, 3)));
+    }
 
     #[test]
     fn a_peer_claiming_master_is_tracked_with_its_pitched_tempo() {

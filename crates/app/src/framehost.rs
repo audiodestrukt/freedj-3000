@@ -44,6 +44,16 @@ impl FrameHost {
         })
     }
 
+    /// FOLLOW: tell the host how this deck's player is (the display
+    /// contract's followed word).
+    pub fn set_followed(&self, f: overdeck_display::Followed) { self.screen.borrow().set_followed(f); }
+
+    /// Whether the host's screen is showing this deck (its watch count
+    /// moved lately, or it never counts): worth drawing.  A deck it isn't
+    /// showing (another deck in view, the mixer, a player not on the
+    /// network) skips its frames and saves the drawing.
+    pub fn watched(&self) -> bool { self.screen.borrow_mut().watched() }
+
     /// Take the screen's touches as pointer events; true if there were any
     /// (the deck draws at once rather than at its idle rate).
     pub fn poll(&mut self) -> bool {
@@ -105,6 +115,21 @@ mod tests {
         assert!(matches!(raw.events[2], egui::Event::PointerButton { pos, pressed: false, .. } if pos == at));
         assert!(matches!(raw.events[3], egui::Event::PointerGone));
         assert!(f.take_egui_input().events.is_empty());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_deck_the_hosts_screen_stops_showing_is_not_worth_drawing() {
+        let (p, _host) = screen("watch", 4, 4);
+        let f = FrameHost::open(&p, 4).unwrap();
+        let panel = Screen::open(&p).unwrap();
+        assert!(f.watched(), "a screen that never counts: always drawn");
+        panel.watch();
+        assert!(f.watched(), "shown");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(!f.watched(), "not shown for over half a second");
+        panel.watch();
+        assert!(f.watched(), "shown again");
         let _ = std::fs::remove_file(p);
     }
 
