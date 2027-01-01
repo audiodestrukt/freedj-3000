@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: align the LINK strip and cover the visible grid.
 //! CDJ-3000 skin: the Pioneer CDJ-3000's player screens, as the second deck
 //! UI beside the XDJ-1000MK2 one in `screen.rs` (`Settings::skin`).
 //!
@@ -972,6 +973,18 @@ fn toggle_meter(ctx: &egui::Context) {
 /// emulator the master's line carried no ticks, most likely because freedj
 /// as master sends no CDJ-3000 position packets; freedj draws the master's
 /// beats from its Link beat packets so the meter shows the phase.
+fn visible_link_beats(beats: &[opendeck_dbserver::GridBeat], rect: Rect, cx: f32, head: f32, scale: f32) -> &[opendeck_dbserver::GridBeat] {
+    if !(scale > 0.0) { return &[]; }
+    let at = |x: f32| (head + (x - cx) / scale) * 1000.0;
+    let first = beats.partition_point(|b| (b.time_ms as f32) < at(rect.left() - 1.0));
+    let end = beats.partition_point(|b| (b.time_ms as f32) <= at(rect.right() + 1.0));
+    &beats[first..end]
+}
+
+fn linked_playhead(wave: Rect, fraction: f32) -> f32 {
+    wave.left() + wave.width() * fraction
+}
+
 fn draw_phase_meter(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32) {
     let p = ui.painter();
     let other_master = snap.master_player != 0 && snap.master_player != snap.player && !snap.master;
@@ -980,6 +993,7 @@ fn draw_phase_meter(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32) {
         p.rect_filled(b, 0.0, BARS_ORANGE);
         label(ui, b.center(), Align2::CENTER_CENTER, snap.master_player, 17.0, u, Color32::BLACK);
     }
+    let cx = linked_playhead(lay.wave, snap.playhead_frac);
     let r = lay.meter;
     // This deck is the sync master: the slot says so (both views) — unless
     // it is one layer of a dual deck, whose slot shows the other layer.
@@ -995,9 +1009,8 @@ fn draw_phase_meter(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32) {
     // alone has nothing to measure against.
     // A dual deck's other layer is always there to show.
     if !(snap.linked || snap.beat2_bpm > 0.0 || snap.layer_peer) { return; }
-    if !meter_shown(ui.ctx()) { return draw_wave_view(ui, snap, wave_view_rect(lay), lay.wave.center().x, lay.wave.width(), u); }
+    if !meter_shown(ui.ctx()) { return draw_wave_view(ui, snap, wave_view_rect(lay), cx, lay.wave.width(), u); }
     let beat_px = 73.0 * u;
-    let cx = r.center().x;
     let master_bib = if snap.beat2_beat_in_bar > 0 { snap.beat2_beat_in_bar as i32 } else { 1 };
     let our_bib = snap.beat_in_bar().unwrap_or(1) as i32;
     let rows = [
@@ -1007,7 +1020,7 @@ fn draw_phase_meter(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32) {
     for (y, phase, bib, col) in rows {
         p.line_segment([Pos2::new(r.min.x, y), Pos2::new(r.max.x, y)], Stroke::new(4.0 * u, col));
         let Some(ph) = phase else { continue };
-        for i in -6..=6i32 {
+        for i in -11..=11i32 {
             let x = cx + (i as f32 - ph) * beat_px;
             if x < r.min.x || x > r.max.x { continue; }
             if (i + bib - 1).rem_euclid(4) == 0 {
@@ -1138,8 +1151,8 @@ fn draw_wave_view(ui: &Ui, snap: &DeckSnapshot, r: Rect, cx: f32, wave_w: f32, u
             p.galley(at, g, TEXT);
         }
         // Its beat grid, drawn where its beats are in the track.
-        let span = (r.width() / per_sec) * 0.6;
-        for b in w.data.beats.iter().filter(|b| ((b.time_ms as f32 / 1000.0) - head).abs() < span) {
+        let visible = visible_link_beats(&w.data.beats, r, cx, head, per_sec);
+        for b in visible {
             let x = cx + (b.time_ms as f32 / 1000.0 - head) * per_sec;
             if x < r.min.x || x > r.max.x { continue; }
             let bar = b.beat_in_bar == 1;
@@ -1206,6 +1219,35 @@ mod helper_tests {
     /// and its playhead is the enlarged waveform's (x 639): the strip was
     /// the phase meter's 272..1008 (Dan: "goes all the way to the right
     /// edge").
+    #[test]
+    fn link_grid_reaches_right_edge() {
+        let beats = (0..400).map(|i| opendeck_dbserver::GridBeat {
+            time_ms: i * 435, beat_in_bar: (i % 4 + 1) as u8, bpm: 138.0,
+        }).collect::<Vec<_>>();
+        let rect = Rect::from_min_max(Pos2::new(272.0,110.0),Pos2::new(1280.0,182.0));
+        for cx in [320.0,640.0] {
+            for scale in [35.0, 140.0, 280.0] {
+                let shown = visible_link_beats(&beats,rect,cx,110.0,scale);
+                let last = shown.last().unwrap().time_ms as f32 / 1000.0;
+                assert!((cx + (last - 110.0)*scale - rect.right()).abs() <= 0.435*scale + 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn link_playheads_follow_wave_position() {
+        use crate::settings::WavePosition;
+        for panel in [true, false] {
+            let lay = layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0,720.0)), panel);
+            for (position, expected) in [(WavePosition::Left,320.0),(WavePosition::Center,640.0)] {
+                let x = linked_playhead(lay.wave, position.frac());
+                assert_eq!(x, expected);
+                assert!(lay.meter.x_range().contains(x));
+                assert!(wave_view_rect(&lay).x_range().contains(x));
+            }
+        }
+    }
+
     #[test]
     fn the_waveform_view_reaches_the_right_edge() {
         for panel_open in [false, true] {
