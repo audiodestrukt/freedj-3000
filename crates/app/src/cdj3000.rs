@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: render optional RGB PLUS LINK waveforms.
 //! CDJ-3000 skin: the Pioneer CDJ-3000's player screens, as the second deck
 //! UI beside the XDJ-1000MK2 one in `screen.rs` (`Settings::skin`).
 //!
@@ -1080,8 +1081,8 @@ fn draw_wave_view(ui: &Ui, snap: &DeckSnapshot, r: Rect, cx: f32, wave_w: f32, u
         let mode = WAVE_MODE.load(std::sync::atomic::Ordering::Relaxed);
         let bands = &w.data.bands;
         let rgb = &w.data.rgb;
-        let coloured = (mode == 0 && !rgb.is_empty()) || (mode == 1 && !bands.is_empty());
-        let draw_rgb = mode == 0 && !rgb.is_empty();
+        let coloured = (matches!(mode, 0 | 3) && !rgb.is_empty()) || (mode == 1 && !bands.is_empty());
+        let draw_rgb = matches!(mode, 0 | 3) && !rgb.is_empty();
         let mut x = r.min.x;
         while x < r.max.x {
             let (a, b) = (first + (x - cx) / per_entry, first + (x + 1.0 - cx) / per_entry);
@@ -1098,7 +1099,14 @@ fn draw_wave_view(ui: &Ui, snap: &DeckSnapshot, r: Rect, cx: f32, wave_w: f32, u
                     // layer, the mean as the core (`pwv5_layers`).
                     let own_end = b.max(a + 1).min(rgb.len());
                     let both_end = (own_end + (own_end - a)).min(rgb.len());
-                    let (outer, outer_c, core, core_c) = pwv5_layers(&rgb[a..own_end], &rgb[a..both_end]);
+                    let (outer, outer_c, core, core_c) = if mode == 3 {
+                        let group = &rgb[a..own_end];
+                        let avg = |k: usize| group.iter().map(|v| v[k] as f32).sum::<f32>() / group.len() as f32;
+                        let peak = group.iter().map(|v| v[3]).max().unwrap_or(0) as f32;
+                        let bar = crate::waveform_cpu::plus_layers([avg(0),avg(1)/1.64,avg(2)/2.24],peak/31.0,avg(3)/31.0);
+                        let color = |[r,g,b]: [f32;3]| Color32::from_rgb(r as u8,g as u8,b as u8);
+                        (bar.outer,color(bar.outer_rgb),bar.core,color(bar.core_rgb))
+                    } else { pwv5_layers(&rgb[a..own_end], &rgb[a..both_end]) };
                     for (frac, col) in [(outer, outer_c), (core, core_c)] {
                         if frac > 0.0 {
                             let hh = half * frac;
@@ -2605,6 +2613,7 @@ pub(crate) fn pwv5_layers(own: &[[u8; 4]], both: &[[u8; 4]]) -> (f32, Color32, f
 
 static WAVE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 pub fn set_wave_mode(m: u8) { WAVE_MODE.store(m, std::sync::atomic::Ordering::Relaxed); }
+pub(crate) fn rgb_plus() -> bool { WAVE_MODE.load(std::sync::atomic::Ordering::Relaxed) == 3 }
 
 /// WAVEFORM DIVISIONS → PHRASE: the track's phrases in the strip under the
 /// overall waveform, where the time scale is otherwise, as a CDJ-3000 draws
@@ -2669,7 +2678,7 @@ fn three_band_stack(m: [u8; 3], height: f32) -> [f32; 3] {
 fn band_style(mode: u8, m: [u8; 3]) -> Option<(Color32, f32)> {
     let top = *m.iter().max().unwrap_or(&0) as f32;
     if top <= 0.0 { return None; }
-    let col = if mode == 0 {
+    let col = if matches!(mode, 0 | 3) {
         // RGB: bass red, mid green, high blue, scaled to full brightness.
         let k = 255.0 / top;
         Color32::from_rgb((m[0] as f32 * k) as u8, (m[1] as f32 * k) as u8, (m[2] as f32 * k) as u8)

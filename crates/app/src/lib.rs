@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: connect optional RGB PLUS rendering.
 //! OpenDeck MVP — play an MP3 with waveform visualization.
 //!
 //! Usage:  opendeck <path/to/file.mp3>
@@ -1177,6 +1178,7 @@ fn make_snapshot<'a>(
         position:      pos,
         sample_rate:   audio.sample_rate,
         channels:      audio.channels,
+        plus_pcm: cdj3000::rgb_plus().then(|| audio.samples.load_full()),
         total_samples: audio.len() as u64,
         cue_point:     f.cue_point,
         memory_cues,
@@ -4204,9 +4206,9 @@ impl DeckApp {
     pub(crate) fn apply_wave_color(&mut self) {
         use renderer::ColorMode as M;
         let mode = match self.settings.wave_color {
-            settings::WaveColor::Blue => M::Blue, settings::WaveColor::Rgb => M::Rgb, settings::WaveColor::ThreeBand => M::ThreeBand,
+            settings::WaveColor::Blue => M::Blue, settings::WaveColor::Rgb | settings::WaveColor::RgbPlus => M::Rgb, settings::WaveColor::ThreeBand => M::ThreeBand,
         };
-        cdj3000::set_wave_mode(mode as u8);
+        cdj3000::set_wave_mode(if self.settings.wave_color == settings::WaveColor::RgbPlus { 3 } else { mode as u8 });
         if let Some(r) = &mut self.renderer { r.set_color_mode(mode); r.set_rgb(self.rb_rgb.clone()); }
     }
 

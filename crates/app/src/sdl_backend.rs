@@ -1,3 +1,5 @@
+// TimeFracture, MicroDeck, 2027-01-01: RGB PLUS sample-level transients.
+// TimeFracture, MicroDeck, 2027-01-01: optional RGB PLUS waveform rendering.
 //! SDL2 render backend (cargo feature `renderer-sdl`, `OPENDECK_RENDERER=sdl`).
 //!
 //! For boards wgpu cannot drive: the VideoCore IV (OpenGL ES 2.0 only) in the
@@ -891,6 +893,10 @@ impl Renderer for SdlRenderer {
         let mut params = WaveformParams::from_frame(snap, vp, self.cols_visible, self.color_mode, self.amp_gain,
                                                     self.num_cols, out_w, sh);
         if self.detail.is_some() { params.detail_off = self.num_cols as f32; }
+        if crate::cdj3000::rgb_plus() { params.color_mode = 3.0; }
+        if let Some(cache) = &mut self.wave_cache {
+            cache.plus_pcm = snap.plus_pcm.clone().filter(|_| self.detail.is_none()).map(|pcm| (pcm, snap.channels.max(1) as usize));
+        }
         params.rgb_off = self.num_cols as f32;
         params.ov_off = self.num_cols as f32 * 2.0;
         if self.rb_rgb.is_some() { params.rgb_heights = 1.0; }
