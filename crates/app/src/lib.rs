@@ -8384,6 +8384,15 @@ mod nfs_load_tests {
 #[no_mangle]
 pub extern "C" fn freedj_ios_main() {
     init_logging();
+    // A panic goes to stderr, which nobody sees on a device: put it in
+    // opendeck-log.txt too (with where it happened), then let the default
+    // hook run so the crash report still names it.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        log::error!("panic: {p}");
+        log::logger().flush();
+        default_hook(p);
+    }));
 
     // iOS gives the process no useful working directory, so every relative path
     // the desktop build uses (the track, `reference/photos/...`) would miss.
