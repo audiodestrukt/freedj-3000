@@ -26,10 +26,6 @@ permissions:
 
 jobs:
   launch:
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: ['', 'v1.0.3', 'v0.3.44']   # TEMPORARY: find the launch crash
     runs-on: macos-26
     timeout-minutes: 40
     steps:
@@ -39,10 +35,10 @@ jobs:
       # The app under test when it is not this commit; the script is always
       # this commit's.
       - name: Checkout the ref to launch
-        if: ${{ (inputs.ref || matrix.ref) != '' }}
+        if: ${{ inputs.ref != '' }}
         uses: actions/checkout@v4.2.2
         with:
-          ref: ${{ inputs.ref || matrix.ref }}
+          ref: ${{ inputs.ref }}
           path: under-test
 
       - name: Select latest Xcode (iOS 26 SDK)
@@ -52,24 +48,24 @@ jobs:
 
       - name: Add the simulator Rust target
         run: |
-          cd "${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}"
+          cd "${{ inputs.ref != '' && 'under-test' || '.' }}"
           rustup target add aarch64-apple-ios-sim
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: ios-sim-${{ inputs.ref || matrix.ref }}
-          workspaces: ${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}
+          key: ios-sim-${{ inputs.ref }}
+          workspaces: ${{ inputs.ref != '' && 'under-test' || '.' }}
           cache-on-failure: true
 
       - name: Launch on an iPad and an iPhone
-        run: tools/ci/ios-sim-smoke.sh "${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}"
+        run: tools/ci/ios-sim-smoke.sh "${{ inputs.ref != '' && 'under-test' || '.' }}"
 
       - name: Upload screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-sim-smoke-${{ inputs.ref || matrix.ref || 'head' }}
+          name: ios-sim-smoke-${{ inputs.ref || 'head' }}
           path: |
             ios-sim-smoke/*.png
             ios-sim-smoke/*.log

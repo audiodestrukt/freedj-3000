@@ -44,7 +44,13 @@ permissions:
   contents: read
 
 jobs:
+  # The app started on a simulated iPad and iPhone (ios-sim.yml): a build
+  # that crashes at launch stops here, before anything is signed or uploaded.
+  launch-check:
+    uses: ./.github/workflows/ios-sim.yml
+
   build-and-upload:
+    needs: launch-check
     outputs:
       testflight: ${{ steps.testflight.outputs.testflight }}
     # macos-26 ships Xcode 26 (iOS 26 SDK) — App Store Connect rejects
