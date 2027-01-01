@@ -1,0 +1,77 @@
+name: iOS launch check
+
+# Builds the iOS app for the simulator and launches it on an iPad and an
+# iPhone (tools/ci/ios-sim-smoke.sh): it must still be running after 20 s,
+# twice per device, with no panic in its log. ios.yml runs this before it
+# builds for TestFlight, so a build that crashes at launch never ships.
+#
+# Also on a pull request that touches the iOS project or this check, and by
+# hand from the Actions tab (`ref` launches an older tag or commit).
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag, branch or commit to launch (empty = this one)
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'tools/ci/ios-sim-smoke.sh'
+      - '.github/workflows/ios-sim.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ['', 'v1.0.3', 'v0.3.44']   # TEMPORARY: find the launch crash
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      # The app under test when it is not this commit; the script is always
+      # this commit's.
+      - name: Checkout the ref to launch
+        if: ${{ (inputs.ref || matrix.ref) != '' }}
+        uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ inputs.ref || matrix.ref }}
+          path: under-test
+
+      - name: Select latest Xcode (iOS 26 SDK)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Add the simulator Rust target
+        run: |
+          cd "${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}"
+          rustup target add aarch64-apple-ios-sim
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-sim-${{ inputs.ref || matrix.ref }}
+          workspaces: ${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}
+          cache-on-failure: true
+
+      - name: Launch on an iPad and an iPhone
+        run: tools/ci/ios-sim-smoke.sh "${{ (inputs.ref || matrix.ref) != '' && 'under-test' || '.' }}"
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sim-smoke-${{ inputs.ref || matrix.ref || 'head' }}
+          path: |
+            ios-sim-smoke/*.png
+            ios-sim-smoke/*.log
+            ios-sim-smoke/*.ips
+          if-no-files-found: ignore
