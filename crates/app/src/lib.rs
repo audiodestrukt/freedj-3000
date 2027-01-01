@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: apply played overview dimming preference.
 //! OpenDeck MVP — play an MP3 with waveform visualization.
 //!
 //! Usage:  opendeck <path/to/file.mp3>
@@ -4837,7 +4838,7 @@ impl DeckApp {
             (None, Some(d), Some(o)) => Some(peer_frame(d, px(o.wave), px(o.overview), main_secs)),
             _ => None,
         };
-        let vp   = renderer::Viewports { wave: px(wave_rect), overview: px(over_rect), dim_played: self.remain_mode, cdj: lay3k.is_some(), light: self.settings.light, peer };
+        let vp   = renderer::Viewports { wave: px(wave_rect), overview: px(over_rect), dim_played: self.settings.dim_overview(self.remain_mode), cdj: lay3k.is_some(), light: self.settings.light, peer };
 
         // Build egui overlay.
         let mut raw = host.take_egui_input();
