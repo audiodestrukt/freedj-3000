@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: add optional RGB PLUS waveform mode.
 //! MENU / UTILITY settings — the unit's scrollable list of preferences.
 //! Persisted as JSON in the app's data dir (beside the tag list) so they
 //! survive a relaunch.  Deliberately minimal: only settings that change real
@@ -107,19 +108,20 @@ impl Skin {
 }
 
 /// Waveform Color, as the CDJ-3000 offers it: BLUE (one colour), RGB
-/// (low red, mid green, high blue: the nexus look) and 3BAND (low blue, mid
-/// amber, high white: what the CDJ-3000's manual shows, the default here).
+/// (low red, mid green, high blue: the nexus look), optional RGB PLUS, and
+/// 3BAND (low blue, mid amber, high white: the default here).
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
 pub enum WaveColor {
     Blue,
     Rgb,
+    RgbPlus,
     #[default]
     ThreeBand,
 }
 
 impl WaveColor {
     pub fn label(self) -> &'static str {
-        match self { WaveColor::Blue => "BLUE", WaveColor::Rgb => "RGB", WaveColor::ThreeBand => "3BAND" }
+        match self { WaveColor::Blue => "BLUE", WaveColor::Rgb => "RGB", WaveColor::RgbPlus => "RGB PLUS", WaveColor::ThreeBand => "3BAND" }
     }
 }
 
@@ -427,7 +429,7 @@ impl Settings {
             Setting::Skin if c.phone => {}
             Setting::Skin         => c.skin = step(&[Skin::Xdj1000Mk2, Skin::Cdj3000], c.skin, dir),
             Setting::DeckView     => c.full_deck = !c.full_deck,
-            Setting::WaveColor    => c.wave_color = step(&[WaveColor::Blue, WaveColor::Rgb, WaveColor::ThreeBand], c.wave_color, dir),
+            Setting::WaveColor    => c.wave_color = step(&[WaveColor::Blue, WaveColor::Rgb, WaveColor::RgbPlus, WaveColor::ThreeBand], c.wave_color, dir),
             Setting::Divisions    => c.divisions = step(&[Divisions::TimeScale, Divisions::Phrase], c.divisions, dir),
             Setting::Stems        => c.stems = !c.stems,
             Setting::Dvs          => c.dvs = step(&crate::dvs::DvsMode::ALL, c.dvs, dir),
@@ -641,6 +643,17 @@ mod tests {
         // Saved and read back with the other settings.
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.skin, Skin::Cdj3000);
+    }
+
+    #[test]
+    fn rgb_plus_waveform_choice() {
+        let mut cfg = Settings::default();
+        assert_eq!(cfg.wave_color, WaveColor::ThreeBand);
+        cfg.wave_color = WaveColor::Rgb;
+        let plus = cfg.cycled(Setting::WaveColor, 1);
+        assert_eq!(plus.wave_color.label(), "RGB PLUS");
+        assert_eq!(plus.cycled(Setting::WaveColor, -1).wave_color.label(), "RGB");
+        assert_eq!(plus.cycled(Setting::WaveColor, 1).wave_color.label(), "3BAND");
     }
 
     #[test]

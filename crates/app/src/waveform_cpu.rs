@@ -1,3 +1,5 @@
+// TimeFracture, MicroDeck, 2027-01-01: RGB PLUS sample-level transients.
+// TimeFracture, MicroDeck, 2027-01-01: optional RGB PLUS waveform rendering.
 #![cfg_attr(not(feature = "renderer-sdl"), allow(dead_code))]
 //! CPU port of the waveform shader (`renderer::WAVEFORM_WGSL`), for render
 //! backends without a GPU the shader can run on.  Same `WaveformParams`, same
@@ -114,6 +116,92 @@ fn unpack(v: u32) -> [f32; 4] {
 #[inline(always)]
 fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
+// RGB PLUS keeps the native FFT bands before the 3-bit LINK palette conversion.
+// A narrow, bright body shows sustained energy. Short attacks extend above it.
+pub(crate) fn plus_layers(bands: [f32;3], peak: f32, mean: f32) -> RgbBar {
+    let [lo, mid, hi] = bands;
+    let energy = [lo*lo, mid*mid*2.7, hi*hi*5.0];
+    let max = energy.iter().copied().fold(0.00001_f32, f32::max);
+    let [r,g,b] = energy.map(|v| v / max);
+    let height = peak.clamp(0.0,1.0);
+    let body = mean.clamp(0.0,height);
+    let outer = height * (0.32 + 0.68 * height);
+    let core = body * (0.24 + 0.47 * body) * (0.52 + 0.48 * body / height.max(0.001));
+    let tint = [r + 0.13*g + 0.22*b, g + 0.05*r + 0.35*b, b + 0.45*g + 0.08*r];
+    let bright = 154.0 + 101.0 * height;
+    RgbBar { core, outer,
+        core_rgb: tint.map(|v| (v * 0.92 + 0.055).min(1.0) * bright),
+        outer_rgb: tint.map(|v| (v * 0.86 + 0.14).min(1.0) * (bright * 0.60)) }
+}
+
+// Inspect only the newly exposed pixel windows, including both stereo channels.
+// The PCM is already decoded. No extra track analysis, audio writes or seeks.
+fn transient(samples: &[f32], ch: usize, pos: f32, width: f32, bar: RgbBar) -> RgbBar {
+    let hop = opendeck_analysis::waveform::HOP_SIZE as f32;
+    let lo = ((pos - width*0.5)*hop).max(0.0) as usize;
+    let hi = (((pos + width*0.5)*hop).ceil() as usize).min(samples.len()/ch);
+    if hi <= lo { return bar; }
+    let mut peak = 0.0_f32;
+    let mut energy = 0.0;
+    let mut edge = 0.0;
+    for i in lo*ch..hi*ch {
+        let v = samples[i];
+        let dv = v - samples[i.saturating_sub(ch)];
+        peak = peak.max(v.abs());
+        energy += v*v;
+        edge += dv*dv;
+    }
+    let rms = (energy / ((hi-lo)*ch) as f32).sqrt();
+    let air = (edge / (energy + 0.000001)).sqrt().min(1.0);
+    let extent = (0.50 * peak + 0.50 * bar.outer).min(1.0);
+    let body = (rms * 1.52).min(extent);
+    let mut out = bar;
+    out.outer = extent;
+    out.core = body;
+    for c in 0..3 {
+        out.core_rgb[c] = (bar.core_rgb[c] + air * [38.0,65.0,140.0][c]).min(255.0);
+    }
+    out
+}
+
+#[test]
+fn rgb_plus_stereo_transient() {
+    let mut samples = vec![0.0;2048];
+    samples[513] = 1.0;
+    let base = plus_layers([0.3,0.2,0.1],0.5,0.5);
+    let hit = transient(&samples,2,0.5,0.125,base);
+    let gap = transient(&samples,2,0.75,0.125,base);
+    assert!(hit.outer > gap.outer && hit.core > gap.core);
+    assert!(hit.core_rgb[2] > gap.core_rgb[2]);
+    assert_eq!(transient(&[],2,0.5,1.0,base),base);
+}
+
+fn plus_bar(cols: &[u32], count: i64, pos: f32, span: f32, gain: f32) -> RgbBar {
+    let mut peak = 0.0_f32;
+    let mut sum = [0.0;4];
+    // Integrate only this pixel. Interpolate between FFT centres at close zoom.
+    let samples = (span.ceil() as usize).clamp(1, 128);
+    for i in 0..samples {
+        let x = pos + ((i as f32 + 0.5)/samples as f32 - 0.5)*span;
+        let v = wave_sample(cols,count,x);
+        peak = peak.max(v[3]);
+        for k in 0..4 { sum[k] += v[k]; }
+    }
+    let [lo,mid,hi,amp] = sum.map(|v| v / samples as f32);
+    plus_layers([lo,mid,hi],peak*gain,amp*gain)
+}
+
+#[test]
+fn rgb_plus_waveform_detail() {
+    let cols = [[0,0,0,0],[200,0,0,255],[0,0,100,64]].map(u32::from_le_bytes);
+    let at = |x| plus_bar(&cols,3,x,0.5,1.0);
+    assert_eq!(at(0.0).outer,0.0);
+    assert!(at(1.0).core_rgb[0] > at(1.0).core_rgb[2]);
+    assert!(at(2.0).core_rgb[2] > at(2.0).core_rgb[0]);
+    assert!(at(0.5).outer < at(1.0).outer);
+    assert!(at(1.0).outer > at(1.0).core);
 }
 
 /// RGB as a CDJ-3000 draws it, the shader's `rgb_bar_color` (fitted to
@@ -329,7 +417,7 @@ impl Bar {
     }
 
     /// RGB mode: draw the CDJ-3000's two layers instead.
-    fn with_rgb(mut self, rb: RgbBar) -> Self { if self.mode == 0 { self.rgb = Some(rb); } self }
+    fn with_rgb(mut self, rb: RgbBar) -> Self { if self.mode == 0 || self.mode == 3 { self.rgb = Some(rb); } self }
 
     /// The shader's `bar_edges`: 3 BAND's band bounds and the outline.
     fn edges(&self) -> [f32; 4] {
@@ -484,7 +572,7 @@ impl WaveGeom {
 
 /// What pixel column `x` of the rect is.  `with_playhead` = false leaves the
 /// red playhead line out (the incremental cache overlays it at copy time).
-fn classify(pal: &Palette, p: &WaveformParams, g: &WaveGeom, cols: &[u32], rect: PxRect, x: usize, with_playhead: bool) -> Column {
+fn classify(pal: &Palette, p: &WaveformParams, g: &WaveGeom, cols: &[u32], rect: PxRect, x: usize, with_playhead: bool, pcm: Option<&(std::sync::Arc<crate::pcm::Pcm>,usize)>) -> Column {
     let r = p.wave_rect;
     let qx = rect.x as f32 + x as f32 + 0.5;
     let sx = (qx - r[0]) / r[2];
@@ -518,6 +606,13 @@ fn classify(pal: &Palette, p: &WaveformParams, g: &WaveGeom, cols: &[u32], rect:
             if pal.light {
                 let side = |d: f32| Bar::new(wave_sample(cols, g.num_cols, col_f + d), p);
                 bar = bar.with_widths(2.0 / g.wave_h, &side(-g.cue_per_px), &side(g.cue_per_px));
+            }
+            if bar.mode == 3 {
+                let mut rb = plus_bar(cols, g.num_cols, col_f, g.cue_per_px, p.amp_gain);
+                if let Some((track,ch)) = pcm {
+                    rb = transient(track, *ch, col_f, g.cue_per_px, rb);
+                }
+                bar = bar.with_rgb(rb);
             }
             if bar.mode == 0 { bar = bar.with_rgb(rgb_bar(cols, g.num_cols, col_f, g.cue_per_px, p.amp_gain, p.rgb_off as usize, p.rgb_heights > 0.5)); }
             Column::Field { bar: Some(bar), bg, tick }
@@ -593,7 +688,7 @@ fn draw_wave(l: &Lut, pal: &Palette, p: &WaveformParams, cols: &[u32], rect: PxR
     // Columns first (everything that does not depend on the row), then rows,
     // writing each row sequentially: one cache line per 8 px, not one per
     // pixel as a column walk would cost.
-    let columns: Vec<Column> = (0..w).map(|x| classify(pal, p, &g, cols, rect, x, true)).collect();
+    let columns: Vec<Column> = (0..w).map(|x| classify(pal, p, &g, cols, rect, x, true, None)).collect();
     fill_columns(l, pal, p, &g, rect, &columns, 0, w, 0, out);
 }
 
@@ -637,6 +732,7 @@ impl WaveKey {
 /// CPU: a one-core board's choice.
 #[derive(Default)]
 pub struct WaveCache {
+    pub(crate) plus_pcm: Option<(std::sync::Arc<crate::pcm::Pcm>,usize)>,
     key: Option<WaveKey>,
     /// Quantised playhead, in pixels (playhead_col / cols_per_px).
     q:   i64,
@@ -722,7 +818,7 @@ pub fn update_wave_cache(lut: &Lut, p: &WaveformParams, cols: &[u32], rect: PxRe
     if fresh {
         cache.pix.clear();
         cache.pix.resize(w * h, 0);
-        let columns: Vec<Column> = (0..w).map(|x| classify(&pal, &pq, &g, cols, rect, x, false)).collect();
+        let columns: Vec<Column> = (0..w).map(|x| classify(&pal, &pq, &g, cols, rect, x, false, cache.plus_pcm.as_ref())).collect();
         fill_columns(lut, &pal, &pq, &g, rect, &columns, 0, w, 0, &mut cache.pix);
         cache.key = Some(key);
         cache.q = q;
@@ -731,12 +827,12 @@ pub fn update_wave_cache(lut: &Lut, p: &WaveformParams, cols: &[u32], rect: PxRe
         if d != 0 {
             let dd = d.unsigned_abs() as usize;
             if dd >= w {
-                let columns: Vec<Column> = (0..w).map(|x| classify(&pal, &pq, &g, cols, rect, x, false)).collect();
+                let columns: Vec<Column> = (0..w).map(|x| classify(&pal, &pq, &g, cols, rect, x, false, cache.plus_pcm.as_ref())).collect();
                 fill_columns(lut, &pal, &pq, &g, rect, &columns, 0, w, 0, &mut cache.pix);
                 update = WaveUpdate::Full;
             } else {
                 let x0 = if d > 0 { w - dd } else { 0 };
-                let columns: Vec<Column> = (x0..x0 + dd).map(|x| classify(&pal, &pq, &g, cols, rect, x, false)).collect();
+                let columns: Vec<Column> = (x0..x0 + dd).map(|x| classify(&pal, &pq, &g, cols, rect, x, false, cache.plus_pcm.as_ref())).collect();
                 if keep_field {
                     if d > 0 { for y in 0..h { cache.pix[y * w..(y + 1) * w].copy_within(dd.., 0); } }
                     else     { for y in 0..h { cache.pix[y * w..(y + 1) * w].copy_within(..w - dd, dd); } }
@@ -801,6 +897,26 @@ fn draw_overview(l: &Lut, pal: &Palette, p: &WaveformParams, cols: &[u32], rect:
         if pal.light {
             let side = |d: f32| Bar::new(peak(sx + d / r[2]), p);
             bar = bar.with_widths(2.0 / r[3], &side(-1.0), &side(1.0));
+        }
+        if bar.mode == 3 && num_cols > 0 {
+            let from = (sx * p.num_cols).max(0.0) as usize;
+            let to = ((sx + 1.0/r[2])*p.num_cols).ceil().max(0.0) as usize;
+            let slice = &cols[from.min(num_cols)..to.max(from+1).min(num_cols)];
+            let mut bands = [0.0_f32;3];
+            let mut peak = 0.0_f32;
+            let mut sum = 0.0;
+            for &v in slice {
+                let c = unpack(v);
+                peak = peak.max(c[3]);
+                sum += c[3];
+                for i in 0..3 { bands[i] += c[i]*c[i]; }
+            }
+            let rb = plus_layers(bands.map(f32::sqrt), peak*p.amp_gain, sum*p.amp_gain/slice.len().max(1) as f32);
+            let mut rb = rb;
+            // Keep space for the cue rail, mirror the overview around its centre.
+            rb.outer *= 0.92;
+            rb.core *= 0.92;
+            bar = bar.with_rgb(rb);
         }
         if bar.mode == 0 && p.ov_off > 0.5 {
             // RGB: the CDJ-3000's overall waveform, from the bottom up.

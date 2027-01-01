@@ -1,3 +1,4 @@
+// TimeFracture, MicroDeck, 2027-01-01: RGB PLUS sample-level transients.
 //! Everything the deck knows, captured once per frame.
 //!
 //! The renderer and the screen chrome are *consumers* of this struct; neither
@@ -140,6 +141,7 @@ pub struct DeckSnapshot<'a> {
     pub position:     u64,
     pub sample_rate:  u32,
     pub channels:     u8,
+    pub(crate) plus_pcm: Option<std::sync::Arc<crate::pcm::Pcm>>,
     pub total_samples: u64,
     /// Start-cue position in source samples (CDJ CUE).
     pub cue_point:    u64,
@@ -367,7 +369,7 @@ impl<'a> DeckSnapshot<'a> {
     pub fn test(tags: &'a opendeck_decode::TrackTags) -> Self {
         DeckSnapshot {
             title: "", loading: None, notice: None, stems: StemsView::default(), tags, file: "", position: 0, sample_rate: 44_100, channels: 2,
-            total_samples: 0, cue_point: 0, memory_cues: &[], phrases: &[], divisions: Default::default(), hot_cues: [None; 8], hot_rgb: [None; 8],
+            plus_pcm: None, total_samples: 0, cue_point: 0, memory_cues: &[], phrases: &[], divisions: Default::default(), hot_cues: [None; 8], hot_rgb: [None; 8],
             perform_mode: crate::input::PerformMode::HotCue, perform_bank: 0, perform_delete: false,
             loop_active: false, loop_start: 0, loop_end: 0, loop_beats: 0.0, tempo_range: 10.0, quantize: false,
             quantize_beats: 1.0, beat_jump_beats: 16.0, reverse: false, slip_reverse: false, playhead_frac: 0.5,
