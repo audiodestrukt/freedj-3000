@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: tap time to toggle elapsed and remaining.
 //! CDJ-3000 skin: the Pioneer CDJ-3000's player screens, as the second deck
 //! UI beside the XDJ-1000MK2 one in `screen.rs` (`Settings::skin`).
 //!
@@ -3100,6 +3101,7 @@ fn draw_info_block(ui: &Ui, snap: &DeckSnapshot, lay: &Layout, u: f32, out: &mut
 
     // Time: REMAIN (elapsed time has no caption), SINGLE, mm:ss + .msec
     let r = lay.time;
+    if tap(ui, r, "cdj-time-mode").0 { out.push(Event::Ui(UiEvent::TimeMode)); }
     if snap.remain_mode {
         label(ui, Pos2::new(r.min.x + 11.0 * u, r.min.y + 8.0 * u), Align2::LEFT_CENTER, "REMAIN", 15.0, u, TEXT);
     }
@@ -3762,5 +3764,37 @@ mod handheld_tests {
         let l = peer_panel_layout(Rect::from_min_size(Pos2::new(0.0, 360.0), egui::vec2(640.0, 120.0)));
         assert!(l.overview.is_negative() || l.overview.area() == 0.0, "no overview on a short band");
         assert!(l.wave.height() > 70.0, "{}", l.wave.height());
+    }
+}
+
+#[cfg(test)]
+mod time_touch_tests {
+    use super::*;
+    use egui::{Event as E, PointerButton, RawInput};
+
+    #[test]
+    fn tapping_time_toggles_the_existing_time_mode() {
+        let tags = opendeck_decode::TrackTags::default();
+        let lay = layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)), false);
+        let at = lay.time.center();
+        for remain in [false, true] {
+            let ctx = egui::Context::default();
+            let mut snap = DeckSnapshot::test(&tags);
+            snap.remain_mode = remain;
+            let frame = |events: Vec<E>| {
+                let mut out = Vec::new();
+                let _ = ctx.run(RawInput { events, screen_rect: Some(lay.screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                        draw_info_block(ui, &snap, &lay, 1.0, &mut out);
+                    });
+                });
+                out
+            };
+            frame(vec![E::PointerMoved(at)]);
+            let btn = |pressed| E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut out = frame(vec![btn(true)]);
+            out.extend(frame(vec![btn(false)]));
+            assert!(out.iter().any(|e| matches!(e, Event::Ui(UiEvent::TimeMode))));
+        }
     }
 }
