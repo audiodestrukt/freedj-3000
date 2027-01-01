@@ -6576,7 +6576,7 @@ fn asking_mixer() -> Option<std::net::Ipv4Addr> { None }
 /// Where `forward = ["auto"]` sends: every other OpenDeck heard on Link and
 /// the AES67 mixer, each at the hub port.
 fn auto_forward_targets(peers: &[(u8, std::net::Ipv4Addr)], me: u8, mixer: Option<std::net::Ipv4Addr>) -> Vec<std::net::SocketAddr> {
-    let port = opendeck_midihub::DEFAULT_PORT;
+    let port = surface::midi::HUB_PORT;
     let mut v: Vec<std::net::SocketAddr> = peers.iter().filter(|(p, _)| *p != me).map(|(_, ip)| (*ip, port).into()).collect();
     if let Some(m) = mixer { v.push((m, port).into()); }
     v.sort(); v.dedup();
