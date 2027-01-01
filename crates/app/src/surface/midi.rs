@@ -137,6 +137,13 @@ fn auto_targets() -> &'static Mutex<Vec<std::net::SocketAddr>> {
     T.get_or_init(Default::default)
 }
 
+/// The port opendeck-hub's MIDI goes to. The browser build has no sockets
+/// and does not link the hub crate, so it carries the figure itself.
+#[cfg(not(target_arch = "wasm32"))]
+pub const HUB_PORT: u16 = opendeck_midihub::DEFAULT_PORT;
+#[cfg(target_arch = "wasm32")]
+pub const HUB_PORT: u16 = 7000;
+
 /// The decks and mixer `forward = ["auto"]` reaches now: every other
 /// OpenDeck on Link and the host the audio goes to, each at the hub port.
 pub fn set_auto_targets(mut to: Vec<std::net::SocketAddr>) {
