@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-01: add two closer waveform zoom levels.
 //! The input bus.
 //!
 //! Every source — keyboard, the touch screen (mouse for now), MIDI, a script,
@@ -166,9 +167,21 @@ pub enum Screen { Browse, TagList, Info, Menu, Perform, Source, History, Playlis
 pub enum PerformMode { HotCue, BeatJump, Stems }
 
 /// Zoom levels for the enlarged waveform, in waveform columns across the
-/// field.  Index 2 is the default the display has always used.
-pub const ZOOM_LEVELS: [f32; 6] = [300.0, 450.0, 600.0, 900.0, 1200.0, 1800.0];
-pub const ZOOM_DEFAULT: usize = 2;
+/// field. The default remains 600 columns, with two closer levels available.
+pub const ZOOM_LEVELS: [f32; 8] = [150.0, 225.0, 300.0, 450.0, 600.0, 900.0, 1200.0, 1800.0];
+pub const ZOOM_DEFAULT: usize = 4;
+
+#[cfg(test)]
+mod zoom_levels_tests {
+    use super::{ZOOM_DEFAULT, ZOOM_LEVELS};
+
+    #[test]
+    fn closer_levels_keep_the_existing_default_and_range() {
+        assert_eq!(ZOOM_LEVELS[ZOOM_DEFAULT], 600.0);
+        assert_eq!(&ZOOM_LEVELS[2..], &[300.0, 450.0, 600.0, 900.0, 1200.0, 1800.0]);
+        assert_eq!(&ZOOM_LEVELS[..2], &[150.0, 225.0]);
+    }
+}
 
 // The fader's range is the TEMPO RANGE menu setting (`Settings::tempo_range`,
 // default ±16 %).
