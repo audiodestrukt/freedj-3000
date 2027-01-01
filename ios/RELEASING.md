@@ -23,6 +23,13 @@ uploaded, so after `ios-v0.3.5` the next unified tag must be `v0.3.6` or
 higher. Running **Release** from the Actions tab builds everything as run
 artifacts only, and uploads to TestFlight only if `testflight` is ticked.
 
+Before it builds for TestFlight, `ios.yml` runs the **iOS launch check**
+(`ios-sim.yml`, `tools/ci/ios-sim-smoke.sh`): the app is built for the
+simulator and started on an iPad and an iPhone, twice each, and must still be
+running after 20 s with no panic in its log. A build that fails it is not
+signed or uploaded. To launch an older version, run the check from the
+Actions tab with `ref` set to its tag.
+
 The tag (`ios-v*`) triggers `.github/workflows/ios.yml` on a `macos-26` runner:
 adds the `aarch64-apple-ios` Rust target → archives (the Xcode "Build Rust"
 phase compiles the `opendeck-app` staticlib) → cloud-signs and uploads to

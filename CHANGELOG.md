@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 - **A deck can be the hub: `forward`.** A surface copies everything it gets to other decks and to the Overdeck mixer while playing its own half, and their lamps come back to it. `forward = ["auto"]` needs no addresses: every other OpenDeck heard on Pro DJ Link plus the mixer the deck's AES67 audio goes to. A lone deck with a two-deck controller (`decks = 2`) and no side given takes the half its player number gives it (odd left, even right), so two units carry one file (`deploy/r36/controllers-s2-pair.toml`) and whichever has the S2 plugged in drives both.
 - **`dj2go-emu`: a DJ2Go in software** (a virtual MIDI port, Linux and macOS): type `play A`, `jog B -3`, `xfader 64`… and it sends what the controller sends; the lamps it is sent print as `led PLAY-A on`. `tools/dj2go-hub-test.sh` runs it through the real hub into two real OpenDeck decks (Link on loopback, audio into a null sink) and checks every lamp that comes back: PASS.
 
+### Fixed
+- **iOS builds are launched before they ship.** The iOS workflow only built, signed and uploaded, so nothing ever started the app before TestFlight. `tools/ci/ios-sim-smoke.sh` (the `iOS launch check` workflow, run ahead of every TestFlight build and on pull requests that touch `ios/`) builds for the simulator and launches it on an iPad and an iPhone, twice each so the second launch reads the first one's saved state: it must still be running after 20 s with no panic and no crash report. Screenshots and the deck's log are kept with the run; `ref` launches an older tag.
+- **A panic on iOS is written to `opendeck-log.txt`** (in the app's folder in Files), as on Android. It went only to stderr, which nobody sees on a device.
+
 ## [1.0.3] — 2026-12-18
 
 Two things from a tester's video (macOS, following a CDJ-3000 on WIDE): a synced deck ignores its tempo slider as a CDJ does and reaches the master's BPM past ±16 %, and BROWSE opens at the last folder after a restart again. Also hand-adjusted grids kept in seconds, so they hold at any sample rate.
