@@ -119,7 +119,18 @@ pub struct FollowClock {
     /// lead-in): the playhead runs on, but not past beat 1 until its beat
     /// packet says it got there.
     cap:         Option<f64>,
+    /// The last few beat packets since the playhead last jumped (a cue, a
+    /// start, a pitch change): each one's grid line and when it came.
+    lines:       Vec<(f64, Instant)>,
 }
+
+/// How many recent beat packets (about 6 s) place the playhead.  The network can make
+/// a packet late, never early, and over Wi-Fi a broadcast beat comes up to
+/// ~150 ms late (held for the access point's next beacon): taking each one
+/// at its word pulled the waveform back and forth.  Of the last few, the
+/// one that came least late is the truth, so the playhead goes by the one
+/// that puts it furthest on.  Wired, they all agree to a millisecond.
+const LINES: usize = 12;
 
 /// Of the beats next to `n`, the one at `bib` in the bar.
 fn on_bar(n: u32, bib: Option<u8>, offset: Option<u32>) -> u32 {
@@ -148,7 +159,11 @@ impl FollowClock {
 
     /// Take what is new in `h` and return the playhead at `now`.
     pub fn update(&mut self, h: &Heard, grid: &Grid, now: Instant) -> Option<f64> {
-        if h.pitch > 0.0 { self.pitch = h.pitch; }
+        if h.pitch > 0.0 {
+            // At another pitch the beats before don't line up with the ones after.
+            if (h.pitch - self.pitch).abs() > 1e-4 { self.lines.clear(); }
+            self.pitch = h.pitch;
+        }
         if let (Some(n @ 1..), Some(bib), true) = (h.beat, h.status_bib, Some(h.status_at) != self.last_status) {
             let off = ((bib as u32 + 7 - (n - 1) % 4) % 4) as usize;
             for (i, v) in self.bar_votes.iter_mut().enumerate() { *v = *v * 0.95 + if i == off { 1.0 } else { 0.0 }; }
@@ -156,12 +171,14 @@ impl FollowClock {
         // A beat packet: the playhead is on the next beat's line, now.
         if let Some(tb) = h.beat_at.filter(|t| Some(*t) != self.last_beat) {
             self.last_beat = Some(tb);
+            let mut clock_at = None;
             let n = match (self.playing, self.beat, self.base) {
                 (true, Some(b), Some((ms, at))) => {
                     // How far into beat b this packet came; beats missed in
                     // between (a lost packet) count too.
-                    let into = ms - grid.ms_of(b) + tb.saturating_duration_since(at).as_secs_f64() * 1000.0 * self.pitch;
-                    Some(b + (into / grid.period_at(b)).round().max(1.0) as u32)
+                    let c = ms + tb.saturating_duration_since(at).as_secs_f64() * 1000.0 * self.pitch;
+                    clock_at = Some(c);
+                    Some(b + ((c - grid.ms_of(b)) / grid.period_at(b)).round().max(1.0) as u32)
                 }
                 // Beats while we hold it paused: it plays (its status says so
                 // a few hundred ms later), from the next beat line.
@@ -174,7 +191,17 @@ impl FollowClock {
                 log::debug!(target: "follow", "beat packet: {:?} → {n}", self.beat);
                 self.cap = None;
                 self.beat = Some(n);
-                self.base = Some((grid.ms_of(n), tb));
+                let line = grid.ms_of(n);
+                // A packet far from where the clock was (half a beat or
+                // more) is news, not delay: start over from it.
+                if clock_at.is_none_or(|c| (c - line).abs() >= grid.period_at(n) * 0.45) { self.lines.clear(); }
+                if self.lines.len() == LINES { self.lines.remove(0); }
+                self.lines.push((line, tb));
+                let pitch = self.pitch;
+                let at = self.lines.iter()
+                    .map(|&(l, t)| l + tb.saturating_duration_since(t).as_secs_f64() * 1000.0 * pitch)
+                    .fold(line, f64::max);
+                self.base = Some((at, tb));
             }
         }
         if Some(h.status_at) != self.last_status {
@@ -205,6 +232,7 @@ impl FollowClock {
             let at = match prev { Some(p) if self.playing && p < ts => p, _ => ts };
             if let Some(ms) = self.at(at) { self.base = Some((ms, ts)); }
             self.playing = h.playing;
+            self.lines.clear();
         }
         let Some(n) = h.beat else { return };
         let here = self.at(ts);
@@ -218,6 +246,7 @@ impl FollowClock {
             if here.is_some() && self.mismatch < 2 { return; }
             self.mismatch = 0;
             self.beat = Some(0);
+            self.lines.clear();
             self.base = Some(((first - grid.period_at(1)).max(0.0), ts));
             self.cap = Some(first);
             return;
@@ -247,6 +276,7 @@ impl FollowClock {
         self.mismatch = 0;
         self.cap = None;
         self.beat = Some(n);
+        self.lines.clear();
         self.base = Some((grid.ms_of(n) + into, ts));
     }
 }
@@ -363,6 +393,58 @@ mod tests {
             t += 10.0;
         }
         out
+    }
+
+    /// Over Wi-Fi: each beat packet comes 0-150 ms late (held for the
+    /// access point's beacon) and one in ten is lost, and each status up to
+    /// 40 ms late.  The waveform stays on the music and doesn't swing back
+    /// and forth with the delays.
+    #[test]
+    fn an_xdj_over_wifi_is_followed_through_late_and_lost_beats() {
+        let grid = Grid::constant(100.0, 125.0);
+        let t0 = Instant::now();
+        let start_ms = grid.ms_of(20) + 100.0;
+        let truth = |t: f64| start_ms + t;
+        let mut c = FollowClock::default();
+        let mut smooth = Smooth::default();
+        let mut h = Heard { beat: None, playing: true, pitch: 1.0, status_at: t0, status_bib: None, beat_at: None, beat_bib: None };
+        // A fixed pseudo-random sequence of delays.
+        let mut seed = 12345u32;
+        let mut rnd = move || { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345); (seed >> 16) as f64 / 65536.0 };
+        let mut due: Vec<(f64, bool, u32)> = Vec::new();   // (arrives at wall ms, beat packet?, beat)
+        let mut next_beat = 21;
+        let mut next_status = 0.0;
+        let (mut worst, mut last_drawn, mut back) = (0.0f64, f64::MIN, 0.0f64);
+        let mut t = 0.0;
+        while t < 30_000.0 {
+            if grid.ms_of(next_beat) - start_ms <= t {
+                if next_beat % 10 != 3 { due.push((t + rnd() * 150.0, true, next_beat)); }
+                next_beat += 1;
+            }
+            if t >= next_status {
+                due.push((t + rnd() * 40.0, false, grid.beat_of(truth(t))));
+                next_status += 200.0;
+            }
+            due.sort_by(|a, b| a.0.total_cmp(&b.0));
+            while due.first().is_some_and(|d| d.0 <= t) {
+                let (at, beat_packet, n) = due.remove(0);
+                let when = t0 + Duration::from_secs_f64(at / 1000.0);
+                if beat_packet { h.beat_at = Some(when); h.beat_bib = Some(((n - 1) % 4 + 1) as u8); }
+                else { h.beat = Some(n); h.status_bib = Some(((n - 1) % 4 + 1) as u8); h.status_at = when; }
+            }
+            let now = t0 + Duration::from_secs_f64(t / 1000.0);
+            if let Some(p) = c.update(&h, &grid, now) {
+                let drawn = smooth.next(p, 1.0, true, now);
+                if t > 3000.0 {
+                    worst = worst.max((drawn - truth(t)).abs());
+                    back = back.max(last_drawn - drawn);
+                }
+                last_drawn = drawn;
+            }
+            t += 1000.0 / 60.0;
+        }
+        assert!(worst < 45.0, "off the music by up to {worst:.1} ms");
+        assert!(back < 2.0, "the waveform went back by {back:.1} ms");
     }
 
     #[test]
@@ -511,7 +593,9 @@ mod tests {
                 let p = c.update(hh, &grid, *at).unwrap();
                 if r.beats > 0 {
                     let n = grid.beat_of(p + 1.0);
-                    assert!((p - grid.ms_of(n)).abs() < 0.5, "a beat packet is on a grid line");
+                    // On its line, to within the jitter of the packets before it and the
+                    // reported pitch's rounding over the few seconds they span.
+                    assert!((p - grid.ms_of(n)).abs() < 5.0, "a beat packet is on a grid line: {:.1}", p - grid.ms_of(n));
                     // The first beat after a PLAY has nothing to have run on from.
                     if since_play > 0 {
                         assert!((before - p).abs() < runon, "and the clock had run on to within {runon} ms of it: {:.1} (beat {n})", before - p);

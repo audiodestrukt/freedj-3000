@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **FOLLOW decks over Wi-Fi.** The playhead follows the player's beats through packets Wi-Fi delays or drops (it anchors on the least-late of the last 12), a player whose keep-alives are lost is found by the address its status comes from, and the deck tells its host (Overdeck's display contract) whether its player is there and playing.
+- **Several plugin decks in one host each hear their players.** The plugin's decks each bound Link's ports themselves, so a player's status (sent to the host's address) reached whichever deck's socket the kernel picked: a FOLLOW deck in Overdeck with two decks never loaded its player's track. The plugin now shares one socket per port among its decks, as the dual deck does.
+
+### Added
+- **The plugin draws its screen into a host's with no window system.** In a host that shows decks' screens (Overdeck's display contract, `OVERDECK_DISPLAY`) on a machine with no X11 or Wayland, such as a handheld under KMSDRM, the deck loop now runs without winit and still draws each deck's screen off-screen. Where wgpu can't open the GPU (it panics on the R36S's libmali EGL; the panic is now caught), the plugin's new `sdl` feature draws it with SDL's software renderer, at 20 frames a second. `OPENDECK_RENDERER=sdl` picks software directly. On an R36S inside Overdeck the deck's screen shows on the handheld's while it plays: CLEAN, 0 gaps, p99 33–38% of the callback budget. Before, with no window system, the deck loop did not start at all.
+
 ### Added
 - **One controller, several devices: `opendeck-hub`.** Plug a DJ2Go (or any MIDI controller) into one machine and run `opendeck-hub --midi DJ2Go --to deck-a --to deck-b --to mixer`: every message goes to each device over UDP, and the LEDs the decks send come back to the controller. A deck listens with a controllers.toml surface `like = "dj2go"` plus `[surface.midi] udp = ":7000"` and keeps its own half by `--deck A|B`, exactly as with the controller plugged in. `like = "<surface>"` is new too: it takes another surface's (usually a preset's) controls for any list left empty. Tested end to end: one hub, two decks, deck A's PLAY reaches deck A only, the shared browse knob both, and deck A's PLAY lamp comes back to the hub (a restarted hub gets every lamp again). The mixer box is Overdeck (freedj-overdeck `demos/dj2go-hub-mixer.toml`, `[[midi]] udp`): the DJ2Go's channel volumes, crossfader, master, phones and PFL keys move its mixer.
 - **The DJ2Go's lamps light**: PLAY (blinks while paused), CUE (blinks while a new cue can be set) and SYNC, per deck, on the button's own note as Mixxx drives them. The preset had no LEDs, so the controller stayed dark.
