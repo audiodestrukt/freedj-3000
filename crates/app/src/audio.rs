@@ -1,3 +1,4 @@
+// Modified by TimeFracture for MicroDeck on 2027-01-02: preserve beat phase on loop activation.
 //! Audio decode and real-time playback with variable-speed timestretching.
 //!
 //! Architecture:
@@ -1320,9 +1321,8 @@ fn read_block_rev(src: &dyn Fn(usize) -> f32, len: usize, pos: usize, want: usiz
 /// it.  With a loop `[ls, le)` active, a block that would run past `le` is
 /// assembled in `scratch` as the loop's tail then its head — one continuous
 /// stream across the wrap, so the stretcher never sees a discontinuity
-/// (seamless, no reset, no click).  A cursor at/after `le` (a loop set behind
-/// the playhead) wraps straight to `ls`.  Without a loop, or past the loop's
-/// reach, it's a plain slice clamped to the end of the track.
+/// (no reset). A cursor already past OUT keeps its phase within the loop.
+/// Without a loop, return a plain slice clamped to the end of the track.
 fn read_block<'a>(
     samples: &'a [f32], pos: usize, want: usize,
     lp: Option<(usize, usize)>, scratch: &'a mut Vec<f32>,
@@ -1340,7 +1340,10 @@ fn read_block<'a>(
 /// the cursor after.  The stem mix reads the same ranges.
 fn block_ranges(len: usize, pos: usize, want: usize, lp: Option<(usize, usize)>) -> ([std::ops::Range<usize>; 2], usize) {
     if let Some((ls, le)) = lp {
-        let pos = if pos >= le { ls } else { pos };
+        // OUT may snap behind the decoder: the stretcher and output queue
+        // already contain that much audio. Replaying it from IN would delay
+        // every subsequent beat. Fold even multiple short loops in one step.
+        let pos = if pos >= le { ls + (pos - le) % (le - ls) } else { pos };
         if pos + want > le {
             let head = (want - (le - pos)).min(le - ls);
             return ([pos..le, ls..ls + head], ls + head);
@@ -1354,6 +1357,69 @@ fn block_ranges(len: usize, pos: usize, want: usize, lp: Option<(usize, usize)>)
 #[cfg(test)]
 mod loop_read_tests {
     use super::{decode_file, pick_rate, read_block, resample_interleaved, to_stereo, StreamResampler};
+
+    // Both decks run on one output clock. Pull the real processor inline so
+    // scheduling jitter cannot masquerade as a shift at the first wrap.
+    #[test]
+    fn manual_loops_keep_two_unsynced_decks_in_phase() {
+        use super::{AudioHandle, GAIN_LOCK};
+        use crate::audio_out::{AudioOut, Format, HostOut, HostSlot, RenderSource, Running};
+        use crate::deck_harness::{deck_on, track, SR};
+        use crate::input::ControlEvent as C;
+        use std::sync::{Arc, atomic::Ordering};
+
+        struct Inline(HostOut);
+        impl AudioOut for Inline {
+            fn format(&self) -> Format { self.0.format() }
+            fn runs_processor(&self) -> bool { true }
+            fn start(self: Box<Self>, src: RenderSource) -> anyhow::Result<Running> {
+                Box::new(self.0).start(src)
+            }
+        }
+        let player = || {
+            let slot: HostSlot = Default::default();
+            let output = Inline(HostOut { sample_rate: SR, slot: slot.clone() });
+            let audio = AudioHandle::open(Box::new(output), None).unwrap();
+            audio.load_samples(Arc::new(crate::pcm::Pcm::new(track(24.0))), SR, 2).unwrap();
+            let mut deck = deck_on(audio);
+            deck.settings.quantize = true;
+            deck.settings.quantize_beats = 1.0;
+            deck.link.sync.store(false, Ordering::Relaxed);
+            let mut out = slot.lock().unwrap().take().unwrap();
+            for _ in 0..5 { out.fill(&mut [0.0; 960]); }
+            deck.send(C::Play);
+            (deck, out)
+        };
+        for beats in [4, 8] {
+            let (mut a, mut left) = player();
+            let (mut b, mut right) = player();
+            let _gain = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut clicks = [Vec::new(), Vec::new()];
+            let mut blocks = [[0.0; 960]; 2]; // 10 ms of stereo at 48 kHz
+            for i in 0..(200 + beats * 150) {
+                if i == 102 { b.send(C::LoopIn); }
+                // OUT 60 ms late, still quantized to the intended beat.
+                if i == 106 + beats * 50 {
+                    b.send(C::LoopOut);
+                    assert!(b.audio.loop_active.load(Ordering::Relaxed));
+                    assert_eq!(b.audio.loop_end.load(Ordering::Relaxed) -
+                        b.audio.loop_start.load(Ordering::Relaxed), beats as u64 * SR as u64);
+                }
+                left.fill(&mut blocks[0]);
+                right.fill(&mut blocks[1]);
+                for (points, buf) in clicks.iter_mut().zip(&blocks) {
+                    if let Some(frame) = buf.chunks_exact(2).position(|f| f[0] > 0.1) {
+                        let at = i * 480 + frame;
+                        if points.last().is_none_or(|&prev| at > prev + 480) { points.push(at); }
+                    }
+                }
+                a.tick();
+                b.tick();
+            }
+            assert!(clicks[0].len() >= 3 * beats + 3);
+            assert_eq!(clicks[0], clicks[1], "{beats} beats: click frames differ");
+        }
+    }
 
     #[test]
     fn the_decoded_rate_wins_over_the_header() {
@@ -1497,13 +1563,17 @@ mod loop_read_tests {
     }
 
     #[test]
-    fn cursor_at_or_past_the_end_wraps_to_start_first() {
+    fn cursor_at_out_wraps_to_in_and_late_out_keeps_the_overshoot() {
         let s = ramp(1000);
         let mut sc = Vec::new();
         let (b, end) = read_block(&s, 300, 50, Some((100, 300)), &mut sc);
         assert_eq!((b[0], end), (100.0, 150));
+        let (b, end) = read_block(&s, 312, 50, Some((100, 300)), &mut sc);
+        assert_eq!((b[0], end), (112.0, 162));
         let (b, end) = read_block(&s, 750, 50, Some((100, 300)), &mut sc);
-        assert_eq!((b[0], end), (100.0, 150));
+        assert_eq!((b[0], end), (150.0, 200));
+        let (b, end) = read_block(&s, 690, 50, Some((100, 300)), &mut sc);
+        assert_eq!((b[0], b[9], b[10], end), (290.0, 299.0, 100.0, 140));
     }
 
     #[test]
